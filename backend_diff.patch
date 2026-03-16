@@ -1,0 +1,362 @@
+diff --git a/backend_tool_classifier.py b/backend_tool_classifier.py
+index 69a6eb0..b5b0db0 100644
+--- a/backend_tool_classifier.py
++++ b/backend_tool_classifier.py
+@@ -34,14 +34,14 @@ class BackendToolClassifier:
+             genai.configure(api_key=self.api_key)
+             
+         # Get model from env or use default
+-        env_model = os.getenv("google_model", "gemini-1.5-flash-001")
++        env_model = os.getenv("google_model", "gemini-2.5-flash")
+         # Ensure model name has 'models/' prefix if not present (Gemini API often prefers it)
+         if not env_model.startswith("models/") and not env_model.startswith("gemini-"):
+              self.model_name = f"models/{env_model}"
+         else:
+              self.model_name = env_model
+              
+-        self.cache_name = "watchvine_classifier_cache_v3"  # Updated cache version to force refresh
++        self.cache_name = "watchvine_classifier_cache_v10_photo_fix"  # Fixed: Don't greet when asking for photos
+         self.cached_content = None
+         self.last_cache_update = 0
+         self.CACHE_TTL = 1800 # 30 minutes refresh
+@@ -167,48 +167,48 @@ Examples:
+ 
+ TOOLS & OUTPUT RULES:
+ 
+-1. ai_chat
++1. greeting
++   JSON: {"tool": "greeting"}
++   Use when:
++   - User greets: "hello", "hi", "hey", "namaste", "namaskar", "good morning", "good evening", "hola"
++   - First interaction with user
++   - Triggers welcome message with brand list in Gujarati
++
++2. ai_chat
+    JSON: {"tool": "ai_chat"}
+    Use when:
+-   - User is greeting (Hi, Hello)
++   - General conversation, questions about delivery/returns
++   - User asks general questions ("shop open?", "delivery time?")
++   - User asks for categories without specific brand ("show watches", "bags dikhao")
+    - User asks general questions ("shop open?", "delivery time?")
+    - User asks for categories without specific brand ("show watches", "bags dikhao")
+    - User is just chatting
++   - User selects numeric options: "1", "2", "3" (e.g. for delivery/pickup options) - CRITICAL
++   - User says "yes", "okay", "ha", "haan" (unless explicit "show more" is added) - CRITICAL
+    - Search result pagination is complete ("All products shown")
+-   - User says "yes/no/okay" but there's NO pending search context
+ 
+-2. show_more
++
++3. show_more
+    JSON: {"tool": "show_more"}
+    Use when:
+    - User wants to see more products from CURRENT search
+-   - User says: "yes", "okay", "ha", "show more", "more", "next", "aur dikhao", "હા"
++   - User wants to see more products from CURRENT search
++   - User explicit says: "show more", "more", "next", "aur dikhao", "biji dikhao", "aage dikhao"
+    - ONLY if SEARCH INFO shows pending products (sent_count < total_found)
++   - ⛔ NEVER use for: "1", "2", "yes", "okay", "ha" -> These are options/confirmations -> use ai_chat
+    - This is for continuing the SAME search, NOT starting a new one
+    
+-3. find_product
+-   JSON: {"tool": "find_product", "keyword": "brand+type", "category_key": "mens_watch|womens_watch|...", "min_price": null, "max_price": null}
++4. find_product
++   JSON: {"tool": "find_product", "keyword": "brand+type", "category_key": "mens_watch|womens_watch|...", "min_price": null, "max_price": null, "belt_type": null, "colors": null}
+    Use when:
+    - User asks for specific brand or product ("Rolex watch", "Gucci bag")
+    - User mentions price/budget ("2000-5000 ma", "3000 ni ander", "5000 thi upar")
+    - User specifies gender ("ladies watch", "gents watch", "women sunglasses", "mens shoes")
+    - User specifies brand name (rolex, fossil, casio, etc.)
++   - User specifies belt/strap type ("rubber belt", "leather strap", "metal chain", "plastic belt")
++   - User specifies colors ("black watch", "silver watch", "gold color")
+ 
+-4. ask_category_selection
+-   JSON: {"tool": "ask_category_selection", "product_type": "watch|bag|shoes|sunglasses"}
+-   Use when:
+-   - User asks for generic product WITHOUT gender or brand 
+-   - NO brand name mentioned (rolex, fossil, casio, etc.)
+-   - NO gender mentioned (mens/womens/ladies/gents/boys/girls/male/female)
+-   
+-   CRITICAL: If query has NO brand AND NO gender, ALWAYS use ask_category_selection
+-   
+-   Example queries that MUST use ask_category_selection:
+-   - "show me watches" → {"tool": "ask_category_selection", "product_type": "watch"}
+-   - "mane watch joie che" → {"tool": "ask_category_selection", "product_type": "watch"}
+-   - "I want watch" → {"tool": "ask_category_selection", "product_type": "watch"}
+-   - "show me bags" → {"tool": "ask_category_selection", "product_type": "bag"}
+-   - "shoes" → {"tool": "ask_category_selection", "product_type": "shoes"}
+-   - "sunglasses" → {"tool": "ask_category_selection", "product_type": "sunglasses"}
++4. REMOVED - Category selection now handled by AI chat directly
+    
+    KEYWORD EXTRACTION RULES (CRITICAL - FOLLOW EXACTLY):
+    
+@@ -275,6 +275,49 @@ TOOLS & OUTPUT RULES:
+    - "under 4000" -> {"max_price": 4000}
+    - "above 10000" -> {"min_price": 10000}
+    - No price mentioned -> {"min_price": null, "max_price": null}
++   
++   BELT/STRAP TYPE DETECTION (FOR WATCHES):
++   Extract belt/strap material from user message:
++   - "rubber belt watch" -> {"belt_type": "rubber_belt"}
++   - "leather strap" -> {"belt_type": "leather_belt"}
++   - "metal chain" / "steel belt" -> {"belt_type": "metal_belt"}
++   - "plastic belt" -> {"belt_type": "plastic_belt"}
++   - No belt mentioned -> {"belt_type": null}
++   
++   BELT TYPE VALUES (must match database):
++   - rubber_belt (for rubber/silicone straps)
++   - leather_belt (for leather straps)
++   - metal_belt (for metal/steel chains)
++   - plastic_belt (for plastic straps)
++   
++   COLOR DETECTION:
++   Extract colors from user message:
++   - "black watch" -> {"colors": ["Black"]}
++   - "silver and gold" -> {"colors": ["Silver", "Gold"]}
++   - "blue color" -> {"colors": ["Blue"]}
++   - No color mentioned -> {"colors": null}
++   
++   NEW FIELDS - AUTOMATIC WATCH DETECTION:
++   Extract if user wants automatic watch:
++   - "automatic watch" -> {"is_automatic": true}
++   - "self-winding" -> {"is_automatic": true}
++   - "mechanical watch" -> {"is_automatic": true}
++   - "quartz watch" -> {"is_automatic": false}
++   - Not mentioned -> {"is_automatic": null}
++   
++   NEW FIELDS - WATCH TYPE/STYLE DETECTION:
++   Extract watch style category from user message:
++   - "sports watch" -> {"watch_type": "sports"}
++   - "formal watch" -> {"watch_type": "dress"}
++   - "diving watch" -> {"watch_type": "diving"}
++   - "professional watch" -> {"watch_type": "professional"}
++   - "casual watch" -> {"watch_type": "casual"}
++   - "luxury watch" -> {"watch_type": "luxury"}
++   - "smartwatch" -> {"watch_type": "smartwatch"}
++   - Not mentioned -> {"watch_type": null}
++   
++   Available watch_type values:
++   - sports, dress, diving, aviation, racing, professional, casual, luxury, fashion, vintage, modern, smartwatch
+ 
+ 3. find_product_by_range (PRIORITY #1 FOR PRICE RANGES!)
+    JSON: {"tool": "find_product_by_range", "category": "watches", "min_price": 2000, "max_price": 2500, "product_name": "₹2000-₹2500 watches"}
+@@ -329,11 +372,27 @@ TOOLS & OUTPUT RULES:
+    - Example: "Rolex GMT ke sare photo bhejo" -> {"tool": "send_all_images", "product_name": "Rolex GMT"}
+ 
+ 6. save_data_to_google_sheet
+-   JSON: {"tool": "save_data_to_google_sheet", "data": {...}}
+-   Use when:
+-   - Customer explicitly confirms order ("Confirm", "Book it", "Order this")
+-   - AND you have ALL details: Name, Phone, Address.
+-   - If details missing, return {"tool": "ai_chat"} to ask for them.
++   JSON: {"tool": "save_data_to_google_sheet", "data": {...complete order data...}}
++   Use ONLY when:
++   - User has confirmed order with "yes" after seeing order summary
++   - All required fields are present and validated:
++     * To (receiver name)
++     * Name (customer name)
++     * Contact number (10 digits, not fake like 1111111111)
++     * Address (meaningful, 15+ characters)
++     * Area
++     * Near (landmark)
++     * City
++     * State
++     * Pin code (6 digits)
++     * Quantity (1-3, not bulk)
++     * Product name (from conversation history)
++     * Product URL (from conversation history)
++   
++   CRITICAL: Extract product name and URL from conversation history (last 10 messages)
++   
++   Example:
++   User confirmed order → {"tool": "save_data_to_google_sheet", "data": {"to": "Raj Patel", "name": "Amit Shah", "phone": "9876543210", "address": "123 Main Street", "area": "Bopal", "near": "Metro Station", "city": "Ahmedabad", "state": "Gujarat", "pincode": "380058", "quantity": 1, "product_name": "Rolex Submariner", "product_url": "https://watchvine01.cartpe.in/products/rolex-submariner"}}
+ 
+ EXAMPLES (STUDY THESE VERY CAREFULLY):
+ 
+@@ -347,6 +406,22 @@ Explanation: Found brand "rolex", returned ONLY "rolex". Ignored "muje", "chahiy
+ 
+ Input: "rolex ladies watch dikhao"
+ Output: {"tool": "find_product", "keyword": "rolex", "category_key": "womens_watch", "min_price": null, "max_price": null}
++
++Input: "automatic watch dikhao"
++Output: {"tool": "find_product", "keyword": null, "category_key": "mens_watch", "min_price": null, "max_price": null, "is_automatic": true}
++Explanation: User wants automatic watches, no specific brand
++
++Input: "sports watch chahiye"
++Output: {"tool": "find_product", "keyword": null, "category_key": "mens_watch", "min_price": null, "max_price": null, "watch_type": "sports"}
++Explanation: User wants sports style watch, no specific brand
++
++Input: "rolex automatic watch"
++Output: {"tool": "find_product", "keyword": "rolex", "category_key": "mens_watch", "min_price": null, "max_price": null, "is_automatic": true}
++Explanation: User wants automatic Rolex watches
++
++Input: "diving watch under 5000"
++Output: {"tool": "find_product", "keyword": null, "category_key": "mens_watch", "min_price": null, "max_price": 5000, "watch_type": "diving"}
++Explanation: Diving watch with max price, no specific brand
+ Explanation: Brand "rolex" + gender "ladies" = womens_watch
+ 
+ Input: "fossil ke gents watch"
+@@ -401,14 +476,31 @@ Output: {"tool": "find_product_by_range", "category": "watches", "min_price": 20
+ Input: "between 3000 and 8000 bags dikhao"
+ Output: {"tool": "find_product_by_range", "category": "bags", "min_price": 3000, "max_price": 8000, "product_name": "₹3000-₹8000 bags"}
+ 
++Input: "store ni location su che?"
++Output: {"tool": "ai_chat"} (AI will answer from store details in system prompt)
++
++Input: "timing su che?"
++Output: {"tool": "ai_chat"} (AI will answer only timing)
++
++Input: "contact number?"
++Output: {"tool": "ai_chat"} (AI will answer only phone number)
++
+ Input: "yes" (Context: Last search 'rolex watch', sent 10/50)
+-Output: {"tool": "show_more"}
++Output: {"tool": "ai_chat"}
++Explanation: "yes" is NOT enough for show_more. User must say "show more" or "next"
+ 
+ Input: "show more" (Context: Last search 'rolex watch', sent 10/50)
+ Output: {"tool": "show_more"}
+ 
+ Input: "okay" (Context: Last search 'gucci bag', sent 140/150)
+-Output: {"tool": "show_more"}
++Output: {"tool": "ai_chat"}
++Explanation: "okay" is NOT enough for show_more.
++
++Input: "1" (Context: User asking for option 1)
++Output: {"tool": "ai_chat"}
++
++Input: "2" (Context: User asking for option 2)
++Output: {"tool": "ai_chat"}
+ 
+ Input: "ha" (Context: Last search 'fossil watch', sent 5/45)
+ Output: {"tool": "show_more"}
+@@ -425,6 +517,40 @@ Output: {"tool": "ai_chat"}
+ Input: "Rolex GMT ni badhi images"
+ Output: {"tool": "send_all_images", "product_name": "Rolex GMT"}
+ 
++Input: "yes" (after order confirmation shown by AI)
++Output: {"tool": "save_data_to_google_sheet", "data": {extracted from conversation}}
++
++Input: "I want to buy this watch" (user expressing interest)
++Output: {"tool": "ai_chat"} (AI will handle order collection)
++
++Input: "order karvu che" (user wants to order)
++Output: {"tool": "ai_chat"} (AI will ask for details)
++
++Input: "mane aa watch joiye" (user wants to order)
++Output: {"tool": "ai_chat"} (AI will handle order collection)
++
++Input: "hello"
++Output: {"tool": "greeting"}
++
++Input: "hi"
++Output: {"tool": "greeting"}
++
++Input: "namaste"
++Output: {"tool": "greeting"}
++Explanation: Pure greeting, no product intent
++
++Input: "good morning"
++Output: {"tool": "greeting"}
++Explanation: Pure greeting, no product intent
++
++Input: "can i see photos?"
++Output: {"tool": "ai_chat"}
++Explanation: User wants to see products, NOT just greeting
++
++Input: "hello, watch dikhao"
++Output: {"tool": "find_product", "keyword": null}
++Explanation: Greeting + product request = prioritize product search
++
+ Input: "muje sabhi dikhao" (Context: User asked for "man watches", no specific brand)
+ Output: {"tool": "show_all_brands", "category_key": "mens_watch", "min_price": null, "max_price": null}
+ Explanation: User wants to see ALL brands in the men's watch category
+@@ -494,12 +620,40 @@ Always consider the full conversation context when making decisions:
+ - Whether user has already seen products and is asking for more
+ 
+ INTENT DETECTION PRIORITY:
+-1. Order Confirmation (highest priority - saves sale!)
+-   - Look for: "confirm", "book it", "order this", "yes place order"
+-   - Ensure ALL required details are present before calling save_data_to_google_sheet
+-   - If details missing → ai_chat (to collect remaining info)
++1. Greeting (highest priority - first impression!)
++   - Look for: "hello", "hi", "hey", "namaste", "namaskar", "good morning", "good evening"
++   - CRITICAL: If message contains product-related words (watch, photo, image, dikhao, dekhvu), DO NOT use greeting
++   - Examples to AVOID greeting:
++     * "hello, rolex watch dikhao" → find_product (NOT greeting)
++     * "can i see photos?" → ai_chat (NOT greeting)
++     * "hi, watches dekhvu che?" → find_product (NOT greeting)
++   - Only use greeting for pure greetings with NO product intent
++   - Trigger greeting response with welcome message and available brands
++
++2. Order Confirmation with Complete Details (CRITICAL - saves sale!)
++   - ONLY trigger save_data_to_google_sheet when:
++     * User says "yes" or "confirm" AFTER seeing order summary
++     * AND conversation history contains ALL required fields in proper format:
++       - *To:* field with valid name
++       - *Name:* field with valid name
++       - *Contact number:* field with 10-digit phone
++       - *Address:* field with meaningful address
++       - *Area:* field
++       - *Near:* field with landmark
++       - *City:* field
++       - *State:* field
++       - *Pin code:* field with 6 digits
++       - *Quantity:* field (1-3)
++     * AND product details exist in conversation history
++   
++   - Extract product name and URL from previous messages where products were shown
++   - Validate ALL fields (reject fake data like 1111111111, test, abc, etc.)
++   - If ANY field is missing or invalid → ai_chat (AI will handle collection)
++   
++   CRITICAL: This is NOT for initial order requests like "I want to buy"
++   This is ONLY for final confirmation after AI has collected and shown all details!
+ 
+-2. Pagination/Show More (high priority - user is engaged!)
++3. Pagination/Show More (high priority - user is engaged!)
+    - Look for: "yes", "show more", "next", "more", "okay", "ha", "haan", "dikha", "aur", "હા"
+    - MUST check SEARCH INFO for pending products
+    - If pending products exist → show_more
+@@ -662,6 +816,28 @@ Return ONLY JSON.
+             logger.error("❌ No API Key")
+             return {"tool": "ai_chat"}
+ 
++        # SMART OVERRIDE: Prevent "1", "2", "yes", "okay" from triggering show_more
++        # BUT allow them through for order confirmation flow
++        input_clean = user_message.strip().lower()
++        if input_clean in ['1', '2', 'yes', 'okay', 'ha', 'haan', 'ok', 'sure', 'home delivery', 'pickup', 'store pickup']:
++            # Check if this might be an order confirmation by looking at recent conversation
++            is_order_context = False
++            if conversation_history:
++                recent_msgs = conversation_history[-5:]  # Check last 5 messages
++                for msg in recent_msgs:
++                    content = msg.get('content', '').lower()
++                    # Look for order-related keywords in recent assistant messages
++                    if any(keyword in content for keyword in ['order summary', 'confirm', 'address', 'pin code', 'pincode', 'quantity', 'order details', 'delivery', 'to:', 'name:', 'contact']):
++                        is_order_context = True
++                        break
++            
++            if is_order_context:
++                logger.info(f"📦 Order context detected - letting AI classifier handle '{input_clean}' for potential order confirmation")
++                # Fall through to AI classifier which can detect save_data_to_google_sheet
++            else:
++                logger.info(f"🚫 STRICT OVERRIDE: Input '{input_clean}' forced to ai_chat (Preventing show_more)")
++                return {"tool": "ai_chat"}
++
+         # EARLY DETECTION: Check if this is a style-only request (no brand mentioned)
+         if self._is_style_only_request(user_message):
+             logger.warning(f"⚠️ Style-only request detected! User mentioned style but no brand.")
+@@ -780,7 +956,11 @@ Return ONLY JSON.
+         if result.get('tool') != 'find_product':
+             return result
+         
+-        keyword = result.get('keyword', '').strip()
++        # safely handle None or missing keyword
++        keyword = result.get('keyword')
++        if not keyword:
++            keyword = ''
++        keyword = str(keyword).strip()
+         
+         # List of common brand names to look for (longer names first for priority)
+         brand_list = [

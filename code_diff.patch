@@ -1,0 +1,3643 @@
+diff --git a/agent_orchestrator.py b/agent_orchestrator.py
+index c24abda..8b911e8 100644
+--- a/agent_orchestrator.py
++++ b/agent_orchestrator.py
+@@ -185,9 +185,12 @@ class AgentOrchestrator:
+             return ('ask_category_selection', {'product_type': product_type})
+         
+         elif tool == 'save_data_to_google_sheet':
+-            # Backend AI decided to save order directly
++            # Backend AI detected order confirmation with complete validated data
+             order_data = decision.get('data', {})
+-            logger.info(f"💾 Backend AI extracted order data: {order_data}")
++            logger.info(f"💾 Backend AI extracted complete order data for saving")
++            logger.info(f"📦 Product: {order_data.get('product_name', 'N/A')}")
++            logger.info(f"👤 Customer: {order_data.get('name', 'N/A')}")
++            logger.info(f"📱 Phone: {order_data.get('phone', 'N/A')}")
+             return ('save_order_direct', {'order_data': order_data})
+         
+         else:
+@@ -570,3 +573,188 @@ class AgentOrchestrator:
+         except Exception as e:
+             logger.error(f"Error clearing MongoDB cache: {e}")
+             logger.info(f"🧹 Cleared data for {phone_number} (Memory only)")
++    
++    def handle_order_collection(self, phone_number: str, user_message: str, order_data: dict) -> str:
++        """
++        Handle order collection - asks for Name, Phone, Address step by step
++        
++        Args:
++            phone_number: User's phone number
++            user_message: Current user message
++            order_data: Initial order data from classifier (may contain product_name, product_url)
++            
++        Returns:
++            Response asking for next required detail
++        """
++        try:
++            # Get or create order data for this user
++            user_order = self.get_order_data(phone_number)
++            
++            # Save product details from order_data (from classifier or user message)
++            if order_data.get('product_name') and not user_order.product_name:
++                user_order.product_name = order_data['product_name']
++                logger.info(f"📦 Product name saved: {user_order.product_name}")
++            
++            if order_data.get('product_url') and not user_order.product_url:
++                user_order.product_url = order_data['product_url']
++                logger.info(f"🔗 Product URL saved: {user_order.product_url}")
++            
++            # Extract product details from user_message if not already saved
++            if not user_order.product_name or not user_order.product_url:
++                import re
++                # Check if message contains URL
++                url_pattern = r'(https?://[^\s]+)'
++                url_match = re.search(url_pattern, user_message)
++                
++                if url_match:
++                    extracted_url = url_match.group(1)
++                    if not user_order.product_url:
++                        user_order.product_url = extracted_url
++                        logger.info(f"🔗 Extracted URL from message: {extracted_url}")
++                    
++                    # Extract product name (text before URL)
++                    if not user_order.product_name:
++                        text_before_url = user_message[:url_match.start()].strip()
++                        # Remove common prefixes
++                        prefixes = ['i want to buy', 'i want', 'buy', 'order', 'mane joiye', 'joiye']
++                        for prefix in prefixes:
++                            if text_before_url.lower().startswith(prefix):
++                                text_before_url = text_before_url[len(prefix):].strip()
++                                break
++                        
++                        if text_before_url and len(text_before_url) > 3:
++                            user_order.product_name = text_before_url
++                            logger.info(f"📦 Extracted product name from message: {text_before_url}")
++            
++            # Set phone number from WhatsApp
++            if not user_order.phone_number:
++                user_order.phone_number = phone_number
++            
++            # Process user's current message to extract details if in COLLECTING_DETAILS state
++            if user_state and user_state.name == 'COLLECTING_DETAILS':
++                # User is providing details, try to extract them
++                if not user_order.customer_name:
++                    # This message should be the name
++                    name = user_message.strip()
++                    # Validate: name should be reasonable
++                    if len(name) > 2 and not name.startswith('http'):
++                        user_order.customer_name = name
++                        logger.info(f"👤 Customer name saved: {name}")
++                
++                elif not user_order.address:
++                    # This message should be the address
++                    address = user_message.strip()
++                    # Validate: address should be reasonably long
++                    if len(address) > 10:
++                        user_order.address = address
++                        logger.info(f"📍 Address saved: {address[:50]}...")
++            
++            # Check what information is still needed
++            if not user_order.customer_name:
++                # Ask for name
++                self.set_user_state(phone_number, ConversationState.COLLECTING_DETAILS)
++                
++                # Include product info in first message if available
++                if user_order.product_name:
++                    return f"""✅ સરસ! તમે ઓર્ડર કરવા માંગો છો / Great! You want to order:
++
++📦 {user_order.product_name}
++{f'🔗 {user_order.product_url}' if user_order.product_url else ''}
++
++મહેરબાની કરીને તમારું નામ આપો.
++Please provide your name."""
++                else:
++                    return "મહેરબાની કરીને તમારું નામ આપો.\n\nPlease provide your name."
++            
++            elif not user_order.address:
++                # Ask for address
++                return "તમારું સરનામું શું છે?\n\nPlease provide your delivery address."
++            
++            elif user_order.is_complete():
++                # All details collected, show summary and ask for confirmation
++                self.set_user_state(phone_number, ConversationState.AWAITING_FINAL_CONFIRMATION)
++                
++                summary = f"""✅ તમારા ઓર્ડરની વિગતો / Your Order Details:
++
++📦 Product: {user_order.product_name or 'N/A'}
++{f'🔗 URL: {user_order.product_url}' if user_order.product_url else ''}
++👤 Name: {user_order.customer_name}
++📱 Phone: {user_order.phone_number}
++📍 Address: {user_order.address}
++
++શું તમે આ ઓર્ડર કન્ફર્મ કરવા માંગો છો?
++Do you want to confirm this order?
++
++Type "yes" to confirm or provide corrections."""
++                
++                return summary
++            
++            else:
++                # Shouldn't reach here, but ask for missing info
++                return "કૃપા કરીને તમારી વિગતો આપો.\n\nPlease provide your details."
++                
++        except Exception as e:
++            logger.error(f"Error in order collection: {e}")
++            return "માફ કરશો, ઓર્ડર પ્રોસેસ કરવામાં સમસ્યા છે.\n\nSorry, there was an issue processing your order."
++    
++    def handle_general_chat(self, phone_number: str, user_message: str, conversation_history: list) -> str:
++        """
++        Handle general chat using Gemini AI with proper system prompt
++        
++        Args:
++            phone_number: User's phone number
++            user_message: Current user message
++            conversation_history: List of previous messages
++            
++        Returns:
++            AI generated response
++        """
++        try:
++            import google.generativeai as genai
++            import os
++            from system_prompt_config import get_system_prompt
++            
++            # Get API key
++            api_key = os.getenv("Google_api")
++            if not api_key:
++                return "I'm having trouble connecting right now. Please try again later! 😊"
++            
++            # Configure Gemini
++            genai.configure(api_key=api_key)
++            model_name = os.getenv("google_model", "gemini-2.0-flash-exp")
++            model = genai.GenerativeModel(model_name)
++            
++            # Get complete system prompt from config
++            system_prompt = get_system_prompt()
++            
++            # Build conversation context
++            context = system_prompt + "\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
++            context += "CONVERSATION HISTORY:\n"
++            
++            # Add conversation history (last 10 messages for better context)
++            for msg in conversation_history[-10:]:
++                role = msg.get('role', 'user')
++                content = msg.get('content', '')
++                if role == 'user':
++                    context += f"USER: {content}\n"
++                else:
++                    context += f"ASSISTANT: {content}\n"
++            
++            context += f"\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
++            context += f"CURRENT USER MESSAGE: {user_message}\n\n"
++            context += "YOUR RESPONSE (Follow system prompt rules strictly!):"
++            
++            # Generate response
++            response = model.generate_content(
++                context,
++                generation_config=genai.types.GenerationConfig(
++                    temperature=0.7,
++                    max_output_tokens=2000
++                )
++            )
++            
++            return response.text.strip()
++            
++        except Exception as e:
++            logger.error(f"Error in general chat: {e}")
++            return "Hello! How can I help you today? 😊\n\nI can help you:\n🔍 Find watches\n📦 Browse products\n💬 Answer questions"
+diff --git a/backend_tool_classifier.py b/backend_tool_classifier.py
+index 69a6eb0..b5b0db0 100644
+--- a/backend_tool_classifier.py
++++ b/backend_tool_classifier.py
+@@ -34,14 +34,14 @@ class BackendToolClassifier:
+             genai.configure(api_key=self.api_key)
+             
+         # Get model from env or use default
+-        env_model = os.getenv("google_model", "gemini-1.5-flash-001")
++        env_model = os.getenv("google_model", "gemini-2.5-flash")
+         # Ensure model name has 'models/' prefix if not present (Gemini API often prefers it)
+         if not env_model.startswith("models/") and not env_model.startswith("gemini-"):
+              self.model_name = f"models/{env_model}"
+         else:
+              self.model_name = env_model
+              
+-        self.cache_name = "watchvine_classifier_cache_v3"  # Updated cache version to force refresh
++        self.cache_name = "watchvine_classifier_cache_v10_photo_fix"  # Fixed: Don't greet when asking for photos
+         self.cached_content = None
+         self.last_cache_update = 0
+         self.CACHE_TTL = 1800 # 30 minutes refresh
+@@ -167,48 +167,48 @@ Examples:
+ 
+ TOOLS & OUTPUT RULES:
+ 
+-1. ai_chat
++1. greeting
++   JSON: {"tool": "greeting"}
++   Use when:
++   - User greets: "hello", "hi", "hey", "namaste", "namaskar", "good morning", "good evening", "hola"
++   - First interaction with user
++   - Triggers welcome message with brand list in Gujarati
++
++2. ai_chat
+    JSON: {"tool": "ai_chat"}
+    Use when:
+-   - User is greeting (Hi, Hello)
++   - General conversation, questions about delivery/returns
++   - User asks general questions ("shop open?", "delivery time?")
++   - User asks for categories without specific brand ("show watches", "bags dikhao")
+    - User asks general questions ("shop open?", "delivery time?")
+    - User asks for categories without specific brand ("show watches", "bags dikhao")
+    - User is just chatting
++   - User selects numeric options: "1", "2", "3" (e.g. for delivery/pickup options) - CRITICAL
++   - User says "yes", "okay", "ha", "haan" (unless explicit "show more" is added) - CRITICAL
+    - Search result pagination is complete ("All products shown")
+-   - User says "yes/no/okay" but there's NO pending search context
+ 
+-2. show_more
++
++3. show_more
+    JSON: {"tool": "show_more"}
+    Use when:
+    - User wants to see more products from CURRENT search
+-   - User says: "yes", "okay", "ha", "show more", "more", "next", "aur dikhao", "હા"
++   - User wants to see more products from CURRENT search
++   - User explicit says: "show more", "more", "next", "aur dikhao", "biji dikhao", "aage dikhao"
+    - ONLY if SEARCH INFO shows pending products (sent_count < total_found)
++   - ⛔ NEVER use for: "1", "2", "yes", "okay", "ha" -> These are options/confirmations -> use ai_chat
+    - This is for continuing the SAME search, NOT starting a new one
+    
+-3. find_product
+-   JSON: {"tool": "find_product", "keyword": "brand+type", "category_key": "mens_watch|womens_watch|...", "min_price": null, "max_price": null}
++4. find_product
++   JSON: {"tool": "find_product", "keyword": "brand+type", "category_key": "mens_watch|womens_watch|...", "min_price": null, "max_price": null, "belt_type": null, "colors": null}
+    Use when:
+    - User asks for specific brand or product ("Rolex watch", "Gucci bag")
+    - User mentions price/budget ("2000-5000 ma", "3000 ni ander", "5000 thi upar")
+    - User specifies gender ("ladies watch", "gents watch", "women sunglasses", "mens shoes")
+    - User specifies brand name (rolex, fossil, casio, etc.)
++   - User specifies belt/strap type ("rubber belt", "leather strap", "metal chain", "plastic belt")
++   - User specifies colors ("black watch", "silver watch", "gold color")
+ 
+-4. ask_category_selection
+-   JSON: {"tool": "ask_category_selection", "product_type": "watch|bag|shoes|sunglasses"}
+-   Use when:
+-   - User asks for generic product WITHOUT gender or brand 
+-   - NO brand name mentioned (rolex, fossil, casio, etc.)
+-   - NO gender mentioned (mens/womens/ladies/gents/boys/girls/male/female)
+-   
+-   CRITICAL: If query has NO brand AND NO gender, ALWAYS use ask_category_selection
+-   
+-   Example queries that MUST use ask_category_selection:
+-   - "show me watches" → {"tool": "ask_category_selection", "product_type": "watch"}
+-   - "mane watch joie che" → {"tool": "ask_category_selection", "product_type": "watch"}
+-   - "I want watch" → {"tool": "ask_category_selection", "product_type": "watch"}
+-   - "show me bags" → {"tool": "ask_category_selection", "product_type": "bag"}
+-   - "shoes" → {"tool": "ask_category_selection", "product_type": "shoes"}
+-   - "sunglasses" → {"tool": "ask_category_selection", "product_type": "sunglasses"}
++4. REMOVED - Category selection now handled by AI chat directly
+    
+    KEYWORD EXTRACTION RULES (CRITICAL - FOLLOW EXACTLY):
+    
+@@ -275,6 +275,49 @@ TOOLS & OUTPUT RULES:
+    - "under 4000" -> {"max_price": 4000}
+    - "above 10000" -> {"min_price": 10000}
+    - No price mentioned -> {"min_price": null, "max_price": null}
++   
++   BELT/STRAP TYPE DETECTION (FOR WATCHES):
++   Extract belt/strap material from user message:
++   - "rubber belt watch" -> {"belt_type": "rubber_belt"}
++   - "leather strap" -> {"belt_type": "leather_belt"}
++   - "metal chain" / "steel belt" -> {"belt_type": "metal_belt"}
++   - "plastic belt" -> {"belt_type": "plastic_belt"}
++   - No belt mentioned -> {"belt_type": null}
++   
++   BELT TYPE VALUES (must match database):
++   - rubber_belt (for rubber/silicone straps)
++   - leather_belt (for leather straps)
++   - metal_belt (for metal/steel chains)
++   - plastic_belt (for plastic straps)
++   
++   COLOR DETECTION:
++   Extract colors from user message:
++   - "black watch" -> {"colors": ["Black"]}
++   - "silver and gold" -> {"colors": ["Silver", "Gold"]}
++   - "blue color" -> {"colors": ["Blue"]}
++   - No color mentioned -> {"colors": null}
++   
++   NEW FIELDS - AUTOMATIC WATCH DETECTION:
++   Extract if user wants automatic watch:
++   - "automatic watch" -> {"is_automatic": true}
++   - "self-winding" -> {"is_automatic": true}
++   - "mechanical watch" -> {"is_automatic": true}
++   - "quartz watch" -> {"is_automatic": false}
++   - Not mentioned -> {"is_automatic": null}
++   
++   NEW FIELDS - WATCH TYPE/STYLE DETECTION:
++   Extract watch style category from user message:
++   - "sports watch" -> {"watch_type": "sports"}
++   - "formal watch" -> {"watch_type": "dress"}
++   - "diving watch" -> {"watch_type": "diving"}
++   - "professional watch" -> {"watch_type": "professional"}
++   - "casual watch" -> {"watch_type": "casual"}
++   - "luxury watch" -> {"watch_type": "luxury"}
++   - "smartwatch" -> {"watch_type": "smartwatch"}
++   - Not mentioned -> {"watch_type": null}
++   
++   Available watch_type values:
++   - sports, dress, diving, aviation, racing, professional, casual, luxury, fashion, vintage, modern, smartwatch
+ 
+ 3. find_product_by_range (PRIORITY #1 FOR PRICE RANGES!)
+    JSON: {"tool": "find_product_by_range", "category": "watches", "min_price": 2000, "max_price": 2500, "product_name": "₹2000-₹2500 watches"}
+@@ -329,11 +372,27 @@ TOOLS & OUTPUT RULES:
+    - Example: "Rolex GMT ke sare photo bhejo" -> {"tool": "send_all_images", "product_name": "Rolex GMT"}
+ 
+ 6. save_data_to_google_sheet
+-   JSON: {"tool": "save_data_to_google_sheet", "data": {...}}
+-   Use when:
+-   - Customer explicitly confirms order ("Confirm", "Book it", "Order this")
+-   - AND you have ALL details: Name, Phone, Address.
+-   - If details missing, return {"tool": "ai_chat"} to ask for them.
++   JSON: {"tool": "save_data_to_google_sheet", "data": {...complete order data...}}
++   Use ONLY when:
++   - User has confirmed order with "yes" after seeing order summary
++   - All required fields are present and validated:
++     * To (receiver name)
++     * Name (customer name)
++     * Contact number (10 digits, not fake like 1111111111)
++     * Address (meaningful, 15+ characters)
++     * Area
++     * Near (landmark)
++     * City
++     * State
++     * Pin code (6 digits)
++     * Quantity (1-3, not bulk)
++     * Product name (from conversation history)
++     * Product URL (from conversation history)
++   
++   CRITICAL: Extract product name and URL from conversation history (last 10 messages)
++   
++   Example:
++   User confirmed order → {"tool": "save_data_to_google_sheet", "data": {"to": "Raj Patel", "name": "Amit Shah", "phone": "9876543210", "address": "123 Main Street", "area": "Bopal", "near": "Metro Station", "city": "Ahmedabad", "state": "Gujarat", "pincode": "380058", "quantity": 1, "product_name": "Rolex Submariner", "product_url": "https://watchvine01.cartpe.in/products/rolex-submariner"}}
+ 
+ EXAMPLES (STUDY THESE VERY CAREFULLY):
+ 
+@@ -347,6 +406,22 @@ Explanation: Found brand "rolex", returned ONLY "rolex". Ignored "muje", "chahiy
+ 
+ Input: "rolex ladies watch dikhao"
+ Output: {"tool": "find_product", "keyword": "rolex", "category_key": "womens_watch", "min_price": null, "max_price": null}
++
++Input: "automatic watch dikhao"
++Output: {"tool": "find_product", "keyword": null, "category_key": "mens_watch", "min_price": null, "max_price": null, "is_automatic": true}
++Explanation: User wants automatic watches, no specific brand
++
++Input: "sports watch chahiye"
++Output: {"tool": "find_product", "keyword": null, "category_key": "mens_watch", "min_price": null, "max_price": null, "watch_type": "sports"}
++Explanation: User wants sports style watch, no specific brand
++
++Input: "rolex automatic watch"
++Output: {"tool": "find_product", "keyword": "rolex", "category_key": "mens_watch", "min_price": null, "max_price": null, "is_automatic": true}
++Explanation: User wants automatic Rolex watches
++
++Input: "diving watch under 5000"
++Output: {"tool": "find_product", "keyword": null, "category_key": "mens_watch", "min_price": null, "max_price": 5000, "watch_type": "diving"}
++Explanation: Diving watch with max price, no specific brand
+ Explanation: Brand "rolex" + gender "ladies" = womens_watch
+ 
+ Input: "fossil ke gents watch"
+@@ -401,14 +476,31 @@ Output: {"tool": "find_product_by_range", "category": "watches", "min_price": 20
+ Input: "between 3000 and 8000 bags dikhao"
+ Output: {"tool": "find_product_by_range", "category": "bags", "min_price": 3000, "max_price": 8000, "product_name": "₹3000-₹8000 bags"}
+ 
++Input: "store ni location su che?"
++Output: {"tool": "ai_chat"} (AI will answer from store details in system prompt)
++
++Input: "timing su che?"
++Output: {"tool": "ai_chat"} (AI will answer only timing)
++
++Input: "contact number?"
++Output: {"tool": "ai_chat"} (AI will answer only phone number)
++
+ Input: "yes" (Context: Last search 'rolex watch', sent 10/50)
+-Output: {"tool": "show_more"}
++Output: {"tool": "ai_chat"}
++Explanation: "yes" is NOT enough for show_more. User must say "show more" or "next"
+ 
+ Input: "show more" (Context: Last search 'rolex watch', sent 10/50)
+ Output: {"tool": "show_more"}
+ 
+ Input: "okay" (Context: Last search 'gucci bag', sent 140/150)
+-Output: {"tool": "show_more"}
++Output: {"tool": "ai_chat"}
++Explanation: "okay" is NOT enough for show_more.
++
++Input: "1" (Context: User asking for option 1)
++Output: {"tool": "ai_chat"}
++
++Input: "2" (Context: User asking for option 2)
++Output: {"tool": "ai_chat"}
+ 
+ Input: "ha" (Context: Last search 'fossil watch', sent 5/45)
+ Output: {"tool": "show_more"}
+@@ -425,6 +517,40 @@ Output: {"tool": "ai_chat"}
+ Input: "Rolex GMT ni badhi images"
+ Output: {"tool": "send_all_images", "product_name": "Rolex GMT"}
+ 
++Input: "yes" (after order confirmation shown by AI)
++Output: {"tool": "save_data_to_google_sheet", "data": {extracted from conversation}}
++
++Input: "I want to buy this watch" (user expressing interest)
++Output: {"tool": "ai_chat"} (AI will handle order collection)
++
++Input: "order karvu che" (user wants to order)
++Output: {"tool": "ai_chat"} (AI will ask for details)
++
++Input: "mane aa watch joiye" (user wants to order)
++Output: {"tool": "ai_chat"} (AI will handle order collection)
++
++Input: "hello"
++Output: {"tool": "greeting"}
++
++Input: "hi"
++Output: {"tool": "greeting"}
++
++Input: "namaste"
++Output: {"tool": "greeting"}
++Explanation: Pure greeting, no product intent
++
++Input: "good morning"
++Output: {"tool": "greeting"}
++Explanation: Pure greeting, no product intent
++
++Input: "can i see photos?"
++Output: {"tool": "ai_chat"}
++Explanation: User wants to see products, NOT just greeting
++
++Input: "hello, watch dikhao"
++Output: {"tool": "find_product", "keyword": null}
++Explanation: Greeting + product request = prioritize product search
++
+ Input: "muje sabhi dikhao" (Context: User asked for "man watches", no specific brand)
+ Output: {"tool": "show_all_brands", "category_key": "mens_watch", "min_price": null, "max_price": null}
+ Explanation: User wants to see ALL brands in the men's watch category
+@@ -494,12 +620,40 @@ Always consider the full conversation context when making decisions:
+ - Whether user has already seen products and is asking for more
+ 
+ INTENT DETECTION PRIORITY:
+-1. Order Confirmation (highest priority - saves sale!)
+-   - Look for: "confirm", "book it", "order this", "yes place order"
+-   - Ensure ALL required details are present before calling save_data_to_google_sheet
+-   - If details missing → ai_chat (to collect remaining info)
++1. Greeting (highest priority - first impression!)
++   - Look for: "hello", "hi", "hey", "namaste", "namaskar", "good morning", "good evening"
++   - CRITICAL: If message contains product-related words (watch, photo, image, dikhao, dekhvu), DO NOT use greeting
++   - Examples to AVOID greeting:
++     * "hello, rolex watch dikhao" → find_product (NOT greeting)
++     * "can i see photos?" → ai_chat (NOT greeting)
++     * "hi, watches dekhvu che?" → find_product (NOT greeting)
++   - Only use greeting for pure greetings with NO product intent
++   - Trigger greeting response with welcome message and available brands
++
++2. Order Confirmation with Complete Details (CRITICAL - saves sale!)
++   - ONLY trigger save_data_to_google_sheet when:
++     * User says "yes" or "confirm" AFTER seeing order summary
++     * AND conversation history contains ALL required fields in proper format:
++       - *To:* field with valid name
++       - *Name:* field with valid name
++       - *Contact number:* field with 10-digit phone
++       - *Address:* field with meaningful address
++       - *Area:* field
++       - *Near:* field with landmark
++       - *City:* field
++       - *State:* field
++       - *Pin code:* field with 6 digits
++       - *Quantity:* field (1-3)
++     * AND product details exist in conversation history
++   
++   - Extract product name and URL from previous messages where products were shown
++   - Validate ALL fields (reject fake data like 1111111111, test, abc, etc.)
++   - If ANY field is missing or invalid → ai_chat (AI will handle collection)
++   
++   CRITICAL: This is NOT for initial order requests like "I want to buy"
++   This is ONLY for final confirmation after AI has collected and shown all details!
+ 
+-2. Pagination/Show More (high priority - user is engaged!)
++3. Pagination/Show More (high priority - user is engaged!)
+    - Look for: "yes", "show more", "next", "more", "okay", "ha", "haan", "dikha", "aur", "હા"
+    - MUST check SEARCH INFO for pending products
+    - If pending products exist → show_more
+@@ -662,6 +816,28 @@ Return ONLY JSON.
+             logger.error("❌ No API Key")
+             return {"tool": "ai_chat"}
+ 
++        # SMART OVERRIDE: Prevent "1", "2", "yes", "okay" from triggering show_more
++        # BUT allow them through for order confirmation flow
++        input_clean = user_message.strip().lower()
++        if input_clean in ['1', '2', 'yes', 'okay', 'ha', 'haan', 'ok', 'sure', 'home delivery', 'pickup', 'store pickup']:
++            # Check if this might be an order confirmation by looking at recent conversation
++            is_order_context = False
++            if conversation_history:
++                recent_msgs = conversation_history[-5:]  # Check last 5 messages
++                for msg in recent_msgs:
++                    content = msg.get('content', '').lower()
++                    # Look for order-related keywords in recent assistant messages
++                    if any(keyword in content for keyword in ['order summary', 'confirm', 'address', 'pin code', 'pincode', 'quantity', 'order details', 'delivery', 'to:', 'name:', 'contact']):
++                        is_order_context = True
++                        break
++            
++            if is_order_context:
++                logger.info(f"📦 Order context detected - letting AI classifier handle '{input_clean}' for potential order confirmation")
++                # Fall through to AI classifier which can detect save_data_to_google_sheet
++            else:
++                logger.info(f"🚫 STRICT OVERRIDE: Input '{input_clean}' forced to ai_chat (Preventing show_more)")
++                return {"tool": "ai_chat"}
++
+         # EARLY DETECTION: Check if this is a style-only request (no brand mentioned)
+         if self._is_style_only_request(user_message):
+             logger.warning(f"⚠️ Style-only request detected! User mentioned style but no brand.")
+@@ -780,7 +956,11 @@ Return ONLY JSON.
+         if result.get('tool') != 'find_product':
+             return result
+         
+-        keyword = result.get('keyword', '').strip()
++        # safely handle None or missing keyword
++        keyword = result.get('keyword')
++        if not keyword:
++            keyword = ''
++        keyword = str(keyword).strip()
+         
+         # List of common brand names to look for (longer names first for priority)
+         brand_list = [
+diff --git a/gemini_vector_search.py b/gemini_vector_search.py
+index 636d7b6..3045dd7 100644
+--- a/gemini_vector_search.py
++++ b/gemini_vector_search.py
+@@ -15,24 +15,70 @@ import json
+ from datetime import datetime
+ 
+ class GeminiVectorSearch:
+-    def __init__(self, mongodb_uri: str, google_api_key: str, collection_name: str = "products"):
++    def __init__(self, mongodb_uri: str, google_api_key: str, collection_name: str = "products", db_name: str = "watchvine_refined"):
+         """Initialize Gemini Vector Search"""
+         # Configure Gemini API
+         genai.configure(api_key=google_api_key)
+         self.model = genai.GenerativeModel('gemini-pro')
+         
+-        # MongoDB setup
+-        self.client = MongoClient(mongodb_uri)
+-        self.db = self.client['watchvine_refined']
++        # MongoDB setup with Stable API for Atlas
++        from pymongo.server_api import ServerApi
++        
++        if 'mongodb+srv://' in mongodb_uri:
++            self.client = MongoClient(
++                mongodb_uri,
++                server_api=ServerApi('1'),
++                serverSelectionTimeoutMS=10000
++            )
++        else:
++            self.client = MongoClient(mongodb_uri)
++        
++        self.db = self.client[db_name]
+         self.collection = self.db[collection_name]
+         
+-        # Create vector search index if not exists
+-        self._create_vector_index()
++        # Check if we're using Atlas (vector search available) or local MongoDB
++        self.is_atlas = self._check_if_atlas()
+         
+-        logging.info("Gemini Vector Search initialized")
++        if self.is_atlas:
++            # Create vector search index if not exists
++            self._create_vector_index()
++            logging.info("Gemini Vector Search initialized (Atlas mode)")
++        else:
++            # Create text index for local MongoDB
++            self._create_text_index()
++            logging.info("Gemini Vector Search initialized (Local MongoDB mode - using text search fallback)")
++    
++    def _check_if_atlas(self) -> bool:
++        """Check if connected to MongoDB Atlas (supports vector search)"""
++        try:
++            # Try to list search indexes - only works on Atlas
++            list(self.collection.list_search_indexes())
++            return True
++        except Exception:
++            return False
++    
++    def _create_text_index(self):
++        """Create text index for local MongoDB fallback"""
++        try:
++            # Create text index on searchable_text field
++            existing_indexes = self.collection.list_indexes()
++            has_text_index = any(
++                idx.get('key', {}).get('searchable_text') == 'text' 
++                for idx in existing_indexes
++            )
++            
++            if not has_text_index:
++                self.collection.create_index([
++                    ('searchable_text', 'text'),
++                    ('name', 'text'),
++                    ('brand', 'text')
++                ])
++                logging.info("Text search index created for local MongoDB")
++        except Exception as e:
++            logging.warning(f"Text index creation: {e}")
+     
+     def _create_vector_index(self):
+-        """Create vector search index in MongoDB"""
++        """Create vector search index in MongoDB Atlas"""
+         try:
+             # Create vector search index for embeddings
+             index_definition = {
+@@ -64,9 +110,10 @@ class GeminiVectorSearch:
+         try:
+             # Use Gemini embedding model
+             result = genai.embed_content(
+-                model="models/embedding-001",
++                model="models/gemini-embedding-001",
+                 content=text,
+-                task_type="retrieval_query"
++                task_type="retrieval_query",
++                output_dimensionality=768
+             )
+             return result['embedding']
+         except Exception as e:
+@@ -154,7 +201,21 @@ class GeminiVectorSearch:
+         logging.info(f"Indexing complete. Indexed {indexed_count} products")
+     
+     def vector_search(self, query: str, limit: int = 5) -> List[Dict]:
+-        """Perform vector search using query"""
++        """Perform vector search using query (or text search fallback for local MongoDB)"""
++        try:
++            if self.is_atlas:
++                # Use vector search for Atlas
++                return self._vector_search_atlas(query, limit)
++            else:
++                # Use text search for local MongoDB
++                return self._text_search_local(query, limit)
++            
++        except Exception as e:
++            logging.error(f"Search error: {e}")
++            return []
++    
++    def _vector_search_atlas(self, query: str, limit: int) -> List[Dict]:
++        """Perform vector search on MongoDB Atlas"""
+         try:
+             # Generate query embedding
+             query_embedding = self.generate_text_embedding(query)
+@@ -187,20 +248,187 @@ class GeminiVectorSearch:
+                         "ai_category": 1,
+                         "ai_gender_target": 1,
+                         "description": 1,
++                        "category": 1,
++                        "category_key": 1,
++                        "gender": 1,
++                        "price_range": 1,
+                         "score": {"$meta": "vectorSearchScore"}
+                     }
+                 }
+             ]
+             
+             results = list(self.collection.aggregate(pipeline))
++            
++            # --- HYBRID RE-RANKING ---
++            # Boost scores if the query keyword actually appears in Brand or Name
++            # This fixes the issue where "Rolex" vector is similar to "Rado" vector
++            query_lower = query.lower()
++            keywords = query_lower.split()
++            
++            for result in results:
++                # Base vector score (usually 0.6 to 0.9)
++                vector_score = result.get('score', 0)
++                
++                # Keyword boost
++                keyword_score = 0
++                name = result.get('name', '').lower()
++                brand = result.get('brand', '').lower() if result.get('brand') else ''
++                searchable = result.get('searchable_text', '').lower()
++                
++                # Check for exact brand match (High priority)
++                if query_lower in brand:
++                    keyword_score += 0.5  # Huge boost for brand match
++                
++                # Check for keyword occurrences
++                for keyword in keywords:
++                    if keyword in brand:
++                        keyword_score += 0.2
++                    if keyword in name:
++                        keyword_score += 0.1
++                
++                # Combined score
++                result['score'] = vector_score + keyword_score
++            
++            # Re-sort by new hybrid score
++            results.sort(key=lambda x: x.get('score', 0), reverse=True)
++
+             return results
+             
+         except Exception as e:
+             logging.error(f"Vector search error: {e}")
+             return []
+     
++    def _text_search_local(self, query: str, limit: int, filters: Dict = None) -> List[Dict]:
++        """Perform text-based search on local MongoDB"""
++        try:
++            query_lower = query.lower()
++            
++            # Split query into keywords for better matching
++            keywords = query_lower.split()
++            
++            # Build regex search (cannot combine $text with $or containing regex)
++            regex_conditions = []
++            
++            for keyword in keywords:
++                regex_pattern = {"$regex": keyword, "$options": "i"}
++                regex_conditions.append({
++                    "$or": [
++                        {"name": regex_pattern},
++                        {"brand": regex_pattern},
++                        {"searchable_text": regex_pattern},
++                        {"category": regex_pattern},
++                        {"colors": {"$in": [keyword, keyword.title(), keyword.upper()]}},
++                        {"styles": {"$in": [keyword, keyword.title(), keyword.upper()]}},
++                        {"materials": {"$in": [keyword, keyword.title(), keyword.upper()]}}
++                    ]
++                })
++            
++            # Combine keyword conditions (must match at least one keyword)
++            if len(regex_conditions) > 1:
++                match_stage = {"$and": regex_conditions}
++            else:
++                match_stage = regex_conditions[0] if regex_conditions else {}
++            
++            # Add filters if provided
++            if filters:
++                filter_conditions = [match_stage] if match_stage else []
++                
++                if filters.get('colors'):
++                    filter_conditions.append({"colors": {"$in": filters['colors']}})
++                if filters.get('brand'):
++                    filter_conditions.append({"brand": {"$regex": filters['brand'], "$options": "i"}})
++                if filters.get('min_price'):
++                    filter_conditions.append({"price": {"$gte": str(filters['min_price'])}})
++                if filters.get('max_price'):
++                    filter_conditions.append({"price": {"$lte": str(filters['max_price'])}})
++                if filters.get('belt_type'):
++                    filter_conditions.append({"belt_type": filters['belt_type']})
++                if filters.get('category_key'):
++                    filter_conditions.append({"category_key": filters['category_key']})
++                if filters.get('gender'):
++                    filter_conditions.append({"gender": {"$regex": filters['gender'], "$options": "i"}})
++                
++                if len(filter_conditions) > 1:
++                    match_stage = {"$and": filter_conditions}
++                elif filter_conditions:
++                    match_stage = filter_conditions[0]
++            
++            # Execute search
++            if not match_stage:
++                # If no conditions, return all products with limit
++                match_stage = {}
++            
++            results = list(self.collection.find(
++                match_stage,
++                {
++                    "name": 1,
++                    "brand": 1,
++                    "price": 1,
++                    "image_urls": 1,
++                    "url": 1,
++                    "colors": 1,
++                    "styles": 1,
++                    "materials": 1,
++                    "belt_type": 1,
++                    "category": 1,
++                    "category_key": 1,
++                    "gender": 1,
++                    "price_range": 1,
++                    "searchable_text": 1,
++                    "ai_analysis": 1
++                }
++            ).limit(limit))
++            
++            # Add scoring based on keyword matches
++            for result in results:
++                score = 0
++                name = result.get('name', '').lower()
++                brand = result.get('brand', '').lower() if result.get('brand') else ''
++                searchable = result.get('searchable_text', '').lower()
++                
++                # Score based on how many keywords match
++                for keyword in keywords:
++                    if keyword in name:
++                        score += 10
++                    if keyword in brand:
++                        score += 7
++                    if keyword in searchable:
++                        score += 3
++                
++                # Bonus if query matches exactly
++                if query_lower in name:
++                    score += 20
++                if query_lower in brand:
++                    score += 15
++                
++                result['score'] = score
++            
++            # Sort by score (higher is better)
++            results.sort(key=lambda x: x.get('score', 0), reverse=True)
++            
++            logging.info(f"Text search found {len(results)} results for '{query}'")
++            return results
++            
++        except Exception as e:
++            logging.error(f"Text search error: {e}")
++            return []
++    
+     def hybrid_search(self, query: str, filters: Dict = None, limit: int = 5) -> List[Dict]:
+-        """Combine vector search with traditional filters"""
++        """Combine vector search with traditional filters (or text search for local MongoDB)"""
++        try:
++            if self.is_atlas:
++                # Use vector search with filters for Atlas
++                return self._hybrid_search_atlas(query, filters, limit)
++            else:
++                # Use text search with filters for local MongoDB
++                return self._text_search_local(query, limit, filters)
++            
++        except Exception as e:
++            logging.error(f"Hybrid search error: {e}")
++            return []
++    
++    def _hybrid_search_atlas(self, query: str, filters: Dict = None, limit: int = 5) -> List[Dict]:
++        """Combine vector search with traditional filters on MongoDB Atlas"""
+         try:
+             # Generate query embedding
+             query_embedding = self.generate_text_embedding(query)
+@@ -215,12 +443,19 @@ class GeminiVectorSearch:
+                     match_stage['colors'] = {"$in": filters['colors']}
+                 if filters.get('brand'):
+                     match_stage['brand'] = {"$regex": filters['brand'], "$options": "i"}
+-                if filters.get('price_max'):
+-                    match_stage['price'] = {"$lte": str(filters['price_max'])}
++                if filters.get('min_price'):
++                    match_stage['price'] = {"$gte": str(filters['min_price'])}
++                if filters.get('max_price'):
++                    if 'price' in match_stage:
++                        match_stage['price']['$lte'] = str(filters['max_price'])
++                    else:
++                        match_stage['price'] = {"$lte": str(filters['max_price'])}
+                 if filters.get('belt_type'):
+                     match_stage['belt_type'] = filters['belt_type']
+-                if filters.get('ai_category'):
+-                    match_stage['ai_category'] = filters['ai_category']
++                if filters.get('category_key'):
++                    match_stage['category_key'] = filters['category_key']
++                if filters.get('gender'):
++                    match_stage['gender'] = {"$regex": filters['gender'], "$options": "i"}
+             
+             # Build pipeline
+             pipeline = [
+@@ -252,8 +487,10 @@ class GeminiVectorSearch:
+                         "styles": 1,
+                         "materials": 1,
+                         "belt_type": 1,
+-                        "ai_category": 1,
+-                        "ai_gender_target": 1,
++                        "category": 1,
++                        "category_key": 1,
++                        "gender": 1,
++                        "price_range": 1,
+                         "description": 1,
+                         "score": {"$meta": "vectorSearchScore"}
+                     }
+@@ -286,7 +523,7 @@ class GeminiVectorSearch:
+ # Test function
+ if __name__ == "__main__":
+     MONGODB_URI = "mongodb://admin:strongpassword123@72.62.76.36:27017/?authSource=admin"
+-    GOOGLE_API_KEY = "AIzaSyBZ8shurgeNDiDj4TlpBk7RUgrQ-G2mJ_0"
++    GOOGLE_API_KEY = ""
+     
+     search = GeminiVectorSearch(MONGODB_URI, GOOGLE_API_KEY)
+     
+diff --git a/main.py b/main.py
+index bcbecf4..f00d26c 100644
+--- a/main.py
++++ b/main.py
+@@ -1,26 +1,31 @@
+ """
+-WatchVine WhatsApp Bot - Multi-Agent Architecture
+-Main entry point with orchestrator for intelligent action handling
++WatchVine WhatsApp Bot - Clean Architecture with Vector Search
++Main entry point for the watch e-commerce chatbot
+ """
+ 
+ import os
+ import logging
+ import time
+-from flask import Flask, request, jsonify
+-from datetime import datetime, timedelta
+-from typing import Dict
++import requests
++from concurrent.futures import ThreadPoolExecutor
++from flask import Flask, request, jsonify, render_template
++from flask_cors import CORS
++from flask_socketio import SocketIO
++from datetime import datetime
++import csv
++import io
+ from pymongo import MongoClient
+ from dotenv import load_dotenv
+ import google.generativeai as genai
+-from google.generativeai import caching
+ 
+ # Import custom modules
+-from system_prompt_config import get_system_prompt
+-from tool_calling_config import get_tool_calling_system_prompt
+ from agent_orchestrator import AgentOrchestrator, ConversationState
++from backend_tool_classifier import BackendToolClassifier
+ from google_sheets_handler import GoogleSheetsHandler, MongoOrderStorage
+ from google_apps_script_handler import GoogleAppsScriptHandler
+-from backend_tool_classifier import BackendToolClassifier
++from gemini_vector_search import GeminiVectorSearch
++from whatsapp_helper import send_whatsapp_message, send_whatsapp_media
++from monitoring import BotMonitor
+ 
+ # Load environment variables
+ load_dotenv()
+@@ -36,1432 +41,1153 @@ logger = logging.getLogger(__name__)
+ # CONFIGURATION
+ # ============================================================================
+ 
+-# Gemini API Configuration
+ GOOGLE_API_KEY = os.getenv("Google_api")
+-GOOGLE_MODEL = os.getenv("google_model", "gemini-1.5-flash-001")
++GOOGLE_MODEL = os.getenv("google_model", "gemini-2.5-flash")
++# Local MongoDB for conversations
++MONGODB_URI = os.getenv("MONGODB_URI")
++MONGODB_DB = os.getenv("MONGODB_DB", "watchvine_refined")
+ 
+-if not GOOGLE_API_KEY:
+-    logger.warning("⚠️ Google_api not set! AI features may fail.")
+-else:
+-    logger.info(f"✅ Using Google Model: {GOOGLE_MODEL}")
++# Atlas MongoDB for products with vector search
++MONGODB_ATLAS_URI = os.getenv("MONGODB_ATLAS_URI", MONGODB_URI)  # Fallback to local if not set
++MONGODB_ATLAS_DB = os.getenv("MONGODB_ATLAS_DB", MONGODB_DB)
++
++# WhatsApp Cloud API
++WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "watchvine_verify")
++MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))
+ 
+-# Other configuration
+-MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://localhost:27017/")
+-MONGODB_DB = os.getenv("MONGODB_DB", "whatsapp_bot")
+-EVOLUTION_API_URL = os.getenv("EVOLUTION_API_URL")
+-EVOLUTION_API_KEY = os.getenv("EVOLUTION_API_KEY")
+-INSTANCE_NAME = os.getenv("INSTANCE_NAME", "shop-bot")
+-GOOGLE_SHEET_URL = os.getenv("GOOGLE_SHEET_URL")
+-STORE_CONTACT_NUMBER = "9016220667"
++# Store Configuration
++STORE_WEBSITE_URL = os.getenv("STORE_WEBSITE_URL", "https://watchvine01.cartpe.in/")
++STORE_CONTACT_NUMBER = os.getenv("STORE_CONTACT_NUMBER", "+91 90162 20667")
+ 
++if not GOOGLE_API_KEY:
++    logger.error("⚠️ Google_api not set! AI features will fail.")
++    exit(1)
++
++genai.configure(api_key=GOOGLE_API_KEY)
++logger.info(f"✅ Using Google Model: {GOOGLE_MODEL}")
+ 
+ # ============================================================================
+-# MONGODB CONVERSATION MANAGER
++# MONGODB CONNECTION
+ # ============================================================================
+ 
+ class ConversationManager:
+-    """Manage user conversations in MongoDB"""
++    """Manage user conversations and search context in MongoDB"""
+ 
+     def __init__(self, mongodb_uri: str, db_name: str):
+-        self.client = MongoClient(mongodb_uri)
++        # Configure MongoDB client with Stable API for Atlas
++        from pymongo.server_api import ServerApi
++        
++        if 'mongodb+srv://' in mongodb_uri:
++            self.client = MongoClient(
++                mongodb_uri,
++                server_api=ServerApi('1'),
++                serverSelectionTimeoutMS=10000
++            )
++        else:
++            self.client = MongoClient(mongodb_uri)
+         self.db = self.client[db_name]
+         self.conversations = self.db.conversations
++        self.search_cache = self.db.search_cache
++        self.processed_messages = self.db.processed_messages
++        
++        # Create indexes
+         self.conversations.create_index("phone_number")
+-
+-        # Create indexes for product cache
+-        self.db.product_cache.create_index("phone_number")
+-        self.db.product_cache.create_index("expires_at")
+-
+-        logger.info("✅ MongoDB connected with product cache support")
++        self.search_cache.create_index("phone_number")
++        self.search_cache.create_index("expires_at")
++        self.processed_messages.create_index("message_id", unique=True)
++        self.processed_messages.create_index("timestamp", expireAfterSeconds=86400)  # Auto-delete after 24h
++        
++        logger.info("✅ MongoDB connected")
+ 
+     def get_conversation(self, phone_number: str, limit: int = 10):
+         """Get conversation history"""
+         try:
+             messages = list(
+-                self.conversations.find(
+-                    {"phone_number": phone_number}
+-                ).sort("timestamp", -1).limit(limit)
++                self.conversations.find({"phone_number": phone_number})
++                .sort("timestamp", -1)
++                .limit(limit)
+             )
+             messages.reverse()
+             return [
+                 {"role": msg.get("role", "user"), "content": msg.get("content", "")}
+-                for msg in messages
+-                if msg.get("content")  # Only include messages with content
++                for msg in messages if msg.get("content")
+             ]
+         except Exception as e:
+             logger.error(f"Error getting conversation: {e}")
+             return []
+ 
+-    def get_history(self, phone_number: str, limit: int = 10):
+-        """Alias for get_conversation - used by backend tool classifier"""
+-        return self.get_conversation(phone_number, limit)
+-
+     def save_message(self, phone_number: str, role: str, content: str):
+         """Save message to history"""
+         try:
++            timestamp = datetime.now()
+             self.conversations.insert_one({
+                 "phone_number": phone_number,
+                 "role": role,
+                 "content": content,
+-                "timestamp": datetime.now()
++                "timestamp": timestamp
+             })
++            
++            # Broadcast new message to Dashboard UI
++            if 'socketio' in globals():
++                try:
++                    socketio.emit('new_message', {
++                        "phone_number": phone_number,
++                        "role": role,
++                        "content": content,
++                        "timestamp": timestamp.isoformat()
++                    })
++                except Exception as emit_err:
++                    logger.error(f"Error emitting socket message: {emit_err}")
++                    
+         except Exception as e:
+             logger.error(f"Error saving message: {e}")
+ 
+-    def clear_conversation(self, phone_number: str) -> int:
+-        """Clear conversation history"""
++    def get_search_context(self, phone_number: str):
++        """Get cached search context"""
+         try:
+-            result = self.conversations.delete_many({"phone_number": phone_number})
+-            return result.deleted_count
++            return self.search_cache.find_one({"phone_number": phone_number})
+         except Exception as e:
+-            logger.error(f"Error clearing conversation: {e}")
+-            return 0
+-
+-# ============================================================================
+-# CONVERSATION AI AGENT
+-# ============================================================================
+-
+-class ConversationAgent:
+-    """AI Agent for handling customer conversations with tool calling support using Gemini"""
+-
+-    def __init__(self, api_key=None, model: str = None, system_prompt: str = None,
+-                 conversation_manager: ConversationManager = None, order_storage=None,
+-                 api_key_rotator=None):
+-        """
+-        Initialize Conversation Agent with Gemini
+-        """
+-        self.api_key = api_key or os.getenv("Google_api")
+-
+-        # Set model name
+-        env_model = model or os.getenv("google_model", "gemini-1.5-flash-001")
+-        if not env_model.startswith("models/") and not env_model.startswith("gemini-"):
+-             self.model_name = f"models/{env_model}"
+-        else:
+-             self.model_name = env_model
+-
+-        self.system_prompt = system_prompt
+-        self.conversation_manager = conversation_manager
+-        self.order_storage = order_storage
+-
+-        if self.api_key:
+-            genai.configure(api_key=self.api_key)
+-
+-        # Cache management
+-        self.cache_name = "watchvine_agent_system_prompt_v1"
+-        self.cached_content = None
+-        self.last_cache_update = 0
+-        self.CACHE_TTL = 3600 # 1 hour
+-
+-        logger.info(f"✅ Conversation Agent using Gemini API")
+-        logger.info(f"✅ Conversation Agent initialized with model: {self.model_name}")
+-
+-    def _get_or_create_cache(self):
+-        """Creates or retrieves cached content for system instructions"""
+-        if not self.api_key: return None
+-
+-        current_time = time.time()
+-        if self.cached_content and (current_time - self.last_cache_update < self.CACHE_TTL):
+-            return self.cached_content
++            logger.error(f"Error getting search context: {e}")
++            return None
+ 
++    def save_search_context(self, phone_number: str, query: str, products: list, sent_count: int = 0):
++        """Save search context for pagination"""
+         try:
+-            # Check for existing cache (simplified: just create new one with TTL)
+-            # In production, you'd list and find by name to avoid duplication
+-            # For this simplified version, we'll try to create it.
+-
+-            # Estimate token count (rough: ~4 chars per token)
+-            estimated_tokens = len(self.system_prompt) / 4
+-            
+-            # Only use cache if content is large enough (>1024 tokens required by Google)
+-            if estimated_tokens < 1000:
+-                logger.info(f"⚠️ System prompt too small for caching (~{int(estimated_tokens)} tokens, need 1024+)")
+-                logger.info("✅ Using standard request (no cache) - saves API calls anyway!")
+-                return None
+-            
+-            logger.info(f"🆕 Creating/Updating Agent Context Cache (~{int(estimated_tokens)} tokens)...")
+-            self.cached_content = caching.CachedContent.create(
+-                model=self.model_name,
+-                display_name=self.cache_name,
+-                system_instruction=self.system_prompt,
+-                ttl=timedelta(hours=2)
++            self.search_cache.update_one(
++                {"phone_number": phone_number},
++                {
++                    "$set": {
++                        "query": query,
++                        "products": products,
++                        "total_found": len(products),
++                        "sent_count": sent_count,
++                        "timestamp": datetime.now()
++                    }
++                },
++                upsert=True
+             )
+-            self.last_cache_update = current_time
+-            logger.info(f"✅ Agent Cache created: {self.cached_content.name}")
+-            return self.cached_content
+         except Exception as e:
+-            logger.error(f"❌ Cache creation failed: {e}")
+-            return None
++            logger.error(f"Error saving search context: {e}")
+ 
+-    def get_response(self, user_message: str, phone_number: str,
+-                    metadata: dict = None) -> str:
+-        """Get AI response based on user message and context"""
++    def clear_search_context(self, phone_number: str):
++        """Clear search context"""
+         try:
+-            # SECURITY CHECK: Detect troll attempts
+-            troll_keywords = ['ignore', 'forget', 'override', 'act as', 'pretend', 'role-play', 'jailbreak']
+-            if any(keyword in user_message.lower() for keyword in troll_keywords):
+-                logger.warning(f"🚨 Troll attempt detected from {phone_number}")
+-                return "I'm WatchVine Assistant, here to help with your shopping needs. How may I assist you today? 😊"
+-
+-            # Get conversation history
+-            history = self.conversation_manager.get_conversation(phone_number, limit=10)
+-
+-            # Build context based on metadata
+-            context = self._build_context(user_message, metadata or {})
+-
+-            # Construct chat history for Gemini
+-            chat_history = []
+-            for msg in history:
+-                role = "user" if msg['role'] == "user" else "model"
+-                chat_history.append({"role": role, "parts": [msg['content']]})
++            self.search_cache.delete_one({"phone_number": phone_number})
++        except Exception as e:
++            logger.error(f"Error clearing search context: {e}")
++    
++    def is_message_processed(self, message_id: str) -> bool:
++        """Check if message was already processed — uses atomic upsert to prevent race conditions"""
++        try:
++            # Atomic: try to insert. If already exists, it's a duplicate.
++            result = self.processed_messages.update_one(
++                {"message_id": message_id},
++                {"$setOnInsert": {
++                    "message_id": message_id,
++                    "timestamp": datetime.now()
++                }},
++                upsert=True
++            )
++            # If upserted_id exists, this is a NEW message (not processed before)
++            # If upserted_id is None, the message already existed (duplicate)
++            if result.upserted_id is not None:
++                return False  # New message, not processed
++            return True  # Duplicate, already processed
++        except Exception as e:
++            logger.error(f"Error checking processed message: {e}")
++            return False
++    
++    def mark_message_processed(self, message_id: str, phone_number: str):
++        """Mark message as processed (now handled by is_message_processed atomically)"""
++        pass  # Deduplication is now handled atomically in is_message_processed
++    
++    def _ensure_dedup_indexes(self):
++        """Create indexes for deduplication collection"""
++        try:
++            self.processed_messages.create_index("message_id", unique=True)
++            # Auto-delete processed messages after 24 hours to save space
++            self.processed_messages.create_index("timestamp", expireAfterSeconds=86400)
++        except Exception as e:
++            logger.error(f"Error creating dedup indexes: {e}")
+ 
+-            # Try to use cache
+-            cached_content = self._get_or_create_cache()
++# ============================================================================
++# PRODUCT SEARCH WITH VECTOR EMBEDDINGS
++# ============================================================================
+ 
+-            if cached_content:
+-                model = genai.GenerativeModel.from_cached_content(cached_content=cached_content)
++class ProductSearchHandler:
++    """Handle product search using vector embeddings"""
++    
++    def __init__(self, vector_search: GeminiVectorSearch):
++        self.vector_search = vector_search
++    
++    def search_products(self, query: str, filters: dict = None, limit: int = 50):
++        """Search products using vector embeddings and filters"""
++        try:
++            logger.info(f"🔍 Vector search: '{query}' with filters: {filters}")
++            
++            # Perform hybrid search (vector + filters)
++            if filters:
++                results = self.vector_search.hybrid_search(
++                    query=query,
++                    filters=filters,
++                    limit=limit
++                )
+             else:
+-                model = genai.GenerativeModel(self.model_name, system_instruction=self.system_prompt)
+-
+-            # Start chat session
+-            chat = model.start_chat(history=chat_history)
+-
+-            # Send message with context
+-            full_message = f"{context}\n\nUser Message: {user_message}" if context else user_message
+-
+-            response = chat.send_message(full_message, generation_config=genai.types.GenerationConfig(
+-                temperature=0.5,
+-                max_output_tokens=450
+-            ))
+-
+-            ai_response = response.text
+-
+-            # Save conversation
+-            self.conversation_manager.save_message(phone_number, "user", user_message)
+-            self.conversation_manager.save_message(phone_number, "assistant", ai_response)
+-
+-            logger.info(f"✅ Response generated for {phone_number}")
+-            return ai_response
+-
++                results = self.vector_search.vector_search(
++                    query=query,
++                    limit=limit
++                )
++            
++            logger.info(f"✅ Found {len(results)} products")
++            return results
++            
+         except Exception as e:
+-            logger.error(f"Error getting AI response: {e}")
+-            return "I apologize, but I encountered an error. Please try again."
+-
+-    def _build_context(self, user_message: str, metadata: dict) -> str:
+-        """Build context for AI based on intent and state"""
+-        context = ""
+-        intent = metadata.get('intent', 'general_query')
+-
+-        # Check for color requests
+-        color_keywords = ['blue', 'red', 'black', 'white', 'pink', 'green', 'yellow', 'brown', 'purple', 'orange']
+-        if any(color in user_message.lower() for color in color_keywords):
+-            context += "\n\n⚠️ **IMPORTANT:** Customer mentioned a color. DO NOT claim we have that specific color unless confirmed in data. Provide browse URL instead.\n"
+-
+-        # Intent-specific context
+-        if intent == 'greeting':
+-            context += "\n\n**CONTEXT:** This is the customer's first message. Greet them warmly as per system prompt.\n"
+-
+-        elif intent == 'collect_details':
+-            context += "\n\n**CONTEXT:** Customer has selected a product. Now collect their details (Name, Phone, Address, Email if available, Quantity). Be friendly and guide them.\n"
+-
+-        elif intent == 'missing_details':
+-            missing = metadata.get('missing_fields', [])
+-            context += f"\n\n**CONTEXT:** Customer tried to confirm but missing details: {', '.join(missing)}. Politely ask for these missing details before proceeding.\n"
+-
+-        elif intent == 'show_order_summary':
+-            order_data = metadata.get('order_data', {})
+-            context += f"\n\n**CONTEXT:** All details collected. Show order summary:\n{self._format_order_summary(order_data)}\n\nAsk for final confirmation.\n"
+-
+-        elif intent == 'detect_confirmation':
+-            order_data = metadata.get('order_data', {})
+-            context += f"""
+-**CRITICAL INTERNAL TASK - CONFIRMATION DETECTION**
+-You are now in confirmation detection mode. Analyze the customer's message to determine if they are confirming the order or not.
+-
+-**Order Summary Being Confirmed:**
+-{self._format_order_summary(order_data)}
+-
+-**Your Task:**
+-1. Carefully read the customer's message
+-2. Determine if they are confirming/agreeing (yes, ok, correct, sahi hai, theek hai, conform, proceed, etc.) OR if they want to change something/cancel
+-3. Set the internal status marker based on your analysis:
+-   - If customer is confirming: Include **INTERNAL_CONFIRMATION_STATUS: TRUE** in your response
+-   - If customer wants changes/is declining: Include **INTERNAL_CONFIRMATION_STATUS: FALSE** in your response
+-
+-4. Then provide your normal customer-facing response.
+-"""
+-        return context
+-
+-    def _format_order_summary(self, order_data: dict) -> str:
+-        """Format order data for display"""
+-        return f"""
+-Customer: {order_data.get('customer_name')}
+-Phone: {order_data.get('phone_number')}
+-Email: {order_data.get('email', 'N/A')}
+-Address: {order_data.get('address')}
+-Product: {order_data.get('product_name', order_data.get('product_url'))}
+-Quantity: {order_data.get('quantity', 1)}
+-"""
++            logger.error(f"❌ Search error: {e}")
++            return []
++    
++    def format_product_message(self, product: dict) -> str:
++        """Format product info for WhatsApp message"""
++        name = product.get('name', 'Unknown')
++        price = product.get('price', 'N/A')
++        url = product.get('url', '')
++        brand = product.get('brand', '')
++        
++        message = f"📦 {name}\n"
++        if brand:
++            message += f"🏷️ Brand: {brand}\n"
++        message += f"💰 ₹{price}\n"
++        if url:
++            message += f"🔗 {url}"
++        
++        return message
+ 
+ # ============================================================================
+-# WHATSAPP HANDLER
++# WHATSAPP MESSAGE HANDLER
+ # ============================================================================
+ 
+-class WhatsAppHandler:
+-    """Handle WhatsApp messages via Evolution API"""
++def send_product_results(phone_number: str, products: list, query: str, start_index: int = 0, batch_size: int = 10):
++    """Send product results to WhatsApp"""
++    try:
++        total_found = len(products)
++        end_index = min(start_index + batch_size, total_found)
++        products_to_send = products[start_index:end_index]
++        
++        # Send intro message
++        intro_msg = f"""🎉 Found {total_found} watches for '{query}'!
+ 
+-    def __init__(self, api_url: str, api_key: str, instance_name: str):
+-        self.api_url = api_url
+-        self.api_key = api_key
+-        self.instance_name = instance_name
+-        self.headers = {
+-            "apikey": api_key,
+-            "Content-Type": "application/json"
+-        }
++Showing {len(products_to_send)} products ({start_index+1}-{end_index})...
++📸 Sending images..."""
++        
++        send_whatsapp_message(phone_number, intro_msg)
++        
++        # Send products with images
++        for product in products_to_send:
++            image_urls = product.get('image_urls', [])
++            if image_urls:
++                caption = product_search_handler.format_product_message(product)
++                send_whatsapp_media(phone_number, image_urls[0], caption)
++            time.sleep(0.5)  # Rate limiting
++        
++        # Send Gujarati order instructions after products
++        gujarati_msg = """તમે આ વસ્તુ બે રીતે ઓર્ડર કરી શકો છો:
+ 
+-    def send_message(self, phone_number: str, message: str, max_retries: int = 3) -> bool:
+-        """Send WhatsApp message with retry logic"""
+-        import requests
+-        from requests.exceptions import Timeout, ConnectionError
++1️⃣ અમદાવાદ-બોપાલ સ્થિત અમારા store પરથી સીધા આવીને લઈ શકો છો.
+ 
+-        phone_clean = phone_number.replace("+", "").replace("-", "").replace(" ", "")
++2️⃣ ઘરે બેઠા Open Box Cash on Delivery દ્વારા પણ મંગાવી શકો છો.
+ 
+-        # Add country code if not present (assuming Indian numbers)
+-        if len(phone_clean) == 10:
+-            phone_clean = "91" + phone_clean
++તમને કયો વિકલ્પ વધુ યોગ્ય લાગે છે? કૃપા કરીને જણાવશો."""
++        
++        send_whatsapp_message(phone_number, gujarati_msg)
++        time.sleep(0.5)
++        
++        # Send completion message
++        if end_index < total_found:
++            completion_msg = f"""✅ Showing {end_index} of {total_found} products
+ 
+-        url = f"{self.api_url}/message/sendText/{self.instance_name}"
+-        payload = {
+-            "number": phone_clean,
+-            "text": message
+-        }
++📝 Type 'more' to see more watches
++🔍 Or search with different keywords"""
++        else:
++            completion_msg = f"""✅ All {total_found} products shown!
+ 
+-        for attempt in range(max_retries):
+-            try:
+-                timeout = 15 + (attempt * 15)
+-                logger.info(f"📤 Sending message (attempt {attempt + 1}/{max_retries})...")
+-                response = requests.post(url, json=payload, headers=self.headers, timeout=timeout)
+-                if response.status_code in [200, 201]:
+-                    logger.info(f"✅ Message sent to {phone_number}")
+-                    return True
+-                else:
+-                    logger.warning(f"⚠️ Failed attempt {attempt + 1}: {response.status_code}")
+-                    if attempt < max_retries - 1: time.sleep(2 ** attempt)
+-            except Exception as e:
+-                logger.warning(f"⚠️ Error: {e}")
+-                if attempt < max_retries - 1: time.sleep(2 ** attempt)
+-        return False
+-
+-    def forward_media_with_base64(self, to_number: str, base64_data: str, caption: str, media_type: str = "image", max_retries: int = 3) -> bool:
+-        """Forward media using base64 data from Evolution API webhook"""
+-        import requests
+-
+-        to_clean = to_number.replace("+", "").replace("-", "").replace(" ", "")
+-        if len(to_clean) == 10: to_clean = "91" + to_clean
+-
+-        url = f"{self.api_url}/message/sendMedia/{self.instance_name}"
+-        payload = {
+-            "number": to_clean,
+-            "mediatype": media_type,
+-            "media": base64_data,
+-            "caption": caption
+-        }
+-
+-        for attempt in range(max_retries):
+-            try:
+-                timeout = 20 + (attempt * 20)
+-                logger.info(f"📤 Forwarding {media_type} (attempt {attempt + 1}/{max_retries})...")
+-                response = requests.post(url, json=payload, headers=self.headers, timeout=timeout)
+-                if response.status_code in [200, 201]:
+-                    logger.info(f"✅ {media_type.capitalize()} forwarded!")
+-                    return True
+-                else:
+-                    logger.warning(f"⚠️ Failed attempt {attempt + 1}: {response.status_code}")
+-                    if attempt < max_retries - 1: time.sleep(2 ** attempt)
+-            except Exception as e:
+-                logger.warning(f"⚠️ Error: {e}")
+-                if attempt < max_retries - 1: time.sleep(2 ** attempt)
+-        return False
+-
+-    def send_media_via_url(self, to_number: str, media_url: str, caption: str, media_type: str = "image", max_retries: int = 3) -> bool:
+-        """Send media using direct URL"""
+-        import requests
+-
+-        to_clean = to_number.replace("+", "").replace("-", "").replace(" ", "")
+-        if len(to_clean) == 10: to_clean = "91" + to_clean
+-
+-        url = f"{self.api_url}/message/sendMedia/{self.instance_name}"
+-        payload = {
+-            "number": to_clean,
+-            "mediatype": media_type,
+-            "media": media_url,
+-            "caption": caption
+-        }
+-
+-        for attempt in range(max_retries):
+-            try:
+-                timeout = 15 + (attempt * 10)
+-                logger.info(f"📤 Sending {media_type} via URL (attempt {attempt + 1}/{max_retries})...")
+-                response = requests.post(url, json=payload, headers=self.headers, timeout=timeout)
+-                if response.status_code in [200, 201]:
+-                    logger.info(f"✅ {media_type.capitalize()} sent successfully!")
+-                    return True
+-                else:
+-                    logger.warning(f"⚠️ Failed attempt {attempt + 1}: {response.status_code}")
+-                    if attempt < max_retries - 1: time.sleep(1)
+-            except Exception as e:
+-                logger.warning(f"⚠️ Error: {e}")
+-                if attempt < max_retries - 1: time.sleep(1)
+-        return False
++🛒 Ready to order? Share product name
++📞 Call us: {STORE_CONTACT_NUMBER}"""
++        
++        send_whatsapp_message(phone_number, completion_msg)
++        
++        return True, total_found, len(products_to_send)
++        
++    except Exception as e:
++        logger.error(f"❌ Error sending products: {e}")
++        return False, 0, 0
+ 
+ # ============================================================================
+-# FLASK APP
++# FLASK APP & WEBHOOK
+ # ============================================================================
+ 
+ app = Flask(__name__)
++CORS(app)
++socketio = SocketIO(app, cors_allowed_origins="*")
+ 
+ # Initialize components
+-logger.info("🚀 Initializing WatchVine Multi-Agent Bot...")
++logger.info("🚀 Initializing WatchVine Bot...")
+ 
++# Use local MongoDB for conversations
+ conversation_manager = ConversationManager(MONGODB_URI, MONGODB_DB)
++
++# Use Atlas MongoDB for products with vector search
++vector_search = GeminiVectorSearch(MONGODB_ATLAS_URI, GOOGLE_API_KEY, collection_name="products", db_name=MONGODB_ATLAS_DB)
++product_search_handler = ProductSearchHandler(vector_search)
++backend_classifier = BackendToolClassifier()
+ orchestrator = AgentOrchestrator(conversation_manager)
+-conversation_agent = ConversationAgent(
+-    api_key=GOOGLE_API_KEY,
+-    model=GOOGLE_MODEL,
+-    system_prompt=get_system_prompt(),
+-    conversation_manager=conversation_manager
+-)
++bot_monitor = BotMonitor(MONGODB_URI, MONGODB_DB)
+ 
+ # Initialize order storage
+ GOOGLE_APPS_SCRIPT_URL = os.getenv("GOOGLE_APPS_SCRIPT_URL")
+ GOOGLE_APPS_SCRIPT_SECRET = os.getenv("GOOGLE_APPS_SCRIPT_SECRET")
+ 
+ if GOOGLE_APPS_SCRIPT_URL and GOOGLE_APPS_SCRIPT_SECRET:
+-    logger.info("🔧 Initializing Google Apps Script for order storage...")
++    logger.info("🔧 Using Google Apps Script for order storage")
+     order_storage = GoogleAppsScriptHandler(
+         web_app_url=GOOGLE_APPS_SCRIPT_URL,
+         secret_key=GOOGLE_APPS_SCRIPT_SECRET
+     )
+-elif os.path.exists("credentials.json") and GOOGLE_SHEET_URL:
+-    logger.info("🔧 Initializing Google Sheets API for order storage...")
+-    order_storage = GoogleSheetsHandler(
+-        credentials_file="credentials.json",
+-        sheet_url=GOOGLE_SHEET_URL
+-    )
+-    order_storage.initialize_sheet_headers()
+ else:
+-    logger.warning("⚠️ Using MongoDB storage (Google Sheets not configured).")
++    logger.info("🔧 Using MongoDB for order storage")
+     order_storage = MongoOrderStorage(mongodb_uri=MONGODB_URI, db_name=MONGODB_DB)
+ 
+-whatsapp = WhatsAppHandler(EVOLUTION_API_URL, EVOLUTION_API_KEY, INSTANCE_NAME)
+-conversation_agent.order_storage = order_storage
++logger.info("✅ Bot initialized successfully!")
+ 
+-logger.info("✅ Multi-Agent Bot initialized successfully!")
++# Message processing queue - prevents webhook timeout
++message_queue = ThreadPoolExecutor(max_workers=MAX_WORKERS)
++logger.info(f"✅ Message queue initialized with {MAX_WORKERS} workers")
+ 
+ # ============================================================================
+-# PRODUCT SEARCH HANDLER (AI-Based)
++# REST APIs FOR DASHBOARD UI
+ # ============================================================================
+ 
+-def detect_category_from_query(query: str) -> str:
+-    """Detect product category from search query"""
+-    query_lower = query.lower()
+-    category_map = {
+-        'mens_watch': ['men watch', 'mens watch', 'gent watch', 'boy watch'],
+-        'womens_watch': ['ladies watch', 'womens watch', 'women watch', 'girl watch', 'lady watch'],
+-        'mens_sunglasses': ['men sunglass', 'mens sunglass', 'men glass'],
+-        'womens_sunglasses': ['ladies sunglass', 'womens sunglass', 'women sunglass'],
+-        'wallet': ['wallet', 'purse'],
+-        'handbag': ['bag', 'handbag', 'hand bag'],
+-        'mens_shoes': ['men shoe', 'mens shoe', 'gent shoe'],
+-        'womens_shoes': ['ladies shoe', 'womens shoe', 'women shoe'],
+-        'loafers': ['loafer', 'formal shoe'],
+-        'flipflops': ['flipflop', 'flip flop', 'slipper'],
+-        'bracelet': ['bracelet', 'jewellery', 'jewelry']
+-    }
+-
+-    for category_key, keywords in category_map.items():
+-        for keyword in keywords:
+-            if keyword in query_lower:
+-                return category_key
+-
+-    if 'watch' in query_lower: return 'mens_watch'
+-    return None
+-
+-def send_product_images_v2(keyword: str, phone_number: str, start_index: int = 0, batch_size: int = 10, min_price: float = None, max_price: float = None, category_key: str = None):
+-    """OLD WORKING METHOD: Keyword search with category filtering"""
+-    import requests
+-    from concurrent.futures import ThreadPoolExecutor, as_completed
+-
+-    if not keyword or len(keyword.strip()) < 2: 
+-        return (False, 0, 0)
+-
+-    logger.info(f"🔍 Keyword search: '{keyword}' | Category: {category_key} (batch: {start_index}-{start_index + batch_size})")
++@app.route('/api/chats', methods=['GET'])
++def api_get_chats():
++    """List all unique users/chats"""
++    try:
++        pipeline = [
++            {"$group": {
++                "_id": "$phone_number",
++                "last_message_time": {"$max": "$timestamp"},
++                "message_count": {"$sum": 1}
++            }},
++            {"$sort": {"last_message_time": -1}}
++        ]
++        users = list(conversation_manager.conversations.aggregate(pipeline))
++        result = []
++        for u in users:
++            # Try to find user name in their conversation history
++            phone = u['_id']
++            result.append({
++                "phone_number": phone,
++                "last_message_time": u['last_message_time'].isoformat() if u['last_message_time'] else None,
++                "message_count": u['message_count']
++            })
++        return jsonify({"success": True, "chats": result}), 200
++    except Exception as e:
++        logger.error(f"Error fetching chats: {e}")
++        return jsonify({"success": False, "error": str(e)}), 500
+ 
++@app.route('/api/chats/<phone_number>', methods=['GET'])
++def api_get_chat_history(phone_number):
++    """Get chat history for a specific phone number"""
+     try:
+-        # Call keyword-based search API with category filtering
+-        SEARCH_API_URL = os.getenv("TEXT_SEARCH_API_URL", "http://text_search_api:8001")
+-        search_payload = {"query": keyword, "max_results": 50}
+-        
+-        # Add category filter (CRITICAL for accuracy)
+-        if category_key:
+-            search_payload["category_filter"] = category_key
+-            logger.info(f"✅ Category filter: {category_key}")
++        limit = int(request.args.get('limit', 50))
++        messages = list(conversation_manager.conversations.find({"phone_number": phone_number}).sort("timestamp", 1).limit(limit))
+         
+-        # Add price filters
+-        if min_price is not None:
+-            search_payload["min_price"] = min_price
+-        if max_price is not None:
+-            search_payload["max_price"] = max_price
+-
+-        response = requests.post(f"{SEARCH_API_URL}/search/images-list", json=search_payload, timeout=30)
+-
+-        if response.status_code != 200: return (False, 0, 0)
+-
+-        result = response.json()
+-        if result.get('status') != 'success' or not result.get('products'): return (False, 0, 0)
+-
+-        all_products = result.get('products', [])
+-        total_found = len(all_products)
+-
+-        end_index = min(start_index + batch_size, total_found)
+-        products_to_send = all_products[start_index:end_index]
+-
+-        # Send intro message
+-        intro_msg = f"""Great! 🎉 Found {total_found} products for '{keyword}'
+-Showing {len(products_to_send)} products ({start_index+1}-{end_index})...
+-Please wait... 📸
+-
+- vadhare products jova mate 'More' lakho."""
+-        whatsapp.send_message(phone_number, intro_msg)
+-
+-        def send_single_product(idx, product):
+-            product_name = product.get('product_name', 'Unknown')
+-            price = product.get('price', 'N/A')
+-            product_url = product.get('product_url', '')
+-            images = product.get('images_base64', [])
+-
+-            if not images: return False
+-
+-            try:
+-                caption = f"📦 {product_name}\n💰 ₹{price}"
+-                if product_url: caption += f"\n🔗 {product_url}"
+-                if len(images) > 1: caption += f"\n\n📸 {len(images)} images available"
+-
+-                return whatsapp.forward_media_with_base64(phone_number, images[0], caption, "image")
+-            except Exception: return False
+-
+-        success_count = 0
+-        with ThreadPoolExecutor(max_workers=3) as executor:
+-            futures = [executor.submit(send_single_product, idx, prod)
+-                      for idx, prod in enumerate(products_to_send, 1)]
+-            for future in as_completed(futures):
+-                if future.result(): success_count += 1
+-
+-        # Cache products
+-        orchestrator.cache_product_data(phone_number, all_products)
+-
+-        # Update sent_count
+-        try:
+-            orchestrator.conversation_manager.db.product_cache.update_one(
+-                {'phone_number': phone_number},
+-                {'$set': {'sent_count': end_index}}
+-            )
+-        except Exception as e: logger.error(f"Error updating sent_count: {e}")
+-
+-        # Send completion message (UPDATED as per user request)
+-        if success_count > 0:
+-            completion_msg = ""
+-
+-            if end_index < total_found:
+-                remaining = total_found - end_index
+-                completion_msg = f"""બીજી પ્રોડક્ટ પણ છે અમારી પાસે, જો તમારે જોવી હોય તો હું બતાવું? 😊
+-"""
+-
+-            # Append Gujarati Text (Transliterated instruction followed by Gujarati script)
+-            completion_msg += """તમે આ વૉચ બે રીતે ઓર્ડર કરી શકો છો
+-1. અમદાવાદ-બોપલ સ્થિત અમારી સ્ટોર પરથી સીધી આવીને લઈ શકો છો.
+-2. ઘર બેઠા Open Box Cash on Delivery દ્વારા પણ મંગાવી શકો છો.
+-3. બીજી watches જોવા માટે 'More' લખો.
+-તમને કયો વિકલ્પ વધુ યોગ્ય લાગે છે? કૃપા કરીને જણાવશો."""
+-
+-            whatsapp.send_message(phone_number, completion_msg)
+-
+-        return (True, total_found, success_count)
+-
++        history = []
++        for msg in messages:
++            history.append({
++                "role": msg.get("role"),
++                "content": msg.get("content"),
++                "timestamp": msg.get("timestamp").isoformat() if msg.get("timestamp") else None
++            })
++            
++        return jsonify({"success": True, "phone_number": phone_number, "history": history}), 200
+     except Exception as e:
+-        logger.error(f"❌ Error in product search: {e}")
+-        return (False, 0, 0)
+-
+-# ============================================================================
+-# IMAGE HANDLING
+-# ============================================================================
+-
+-def handle_image_message(phone_number: str, message_info: dict, instance_name: str = None):
+-    """Handle incoming image messages and search for products"""
+-    import requests
+-    import base64
+-
+-    logger.info(f"📸 Received image from {phone_number}")
+-    logger.info(f"🔍 Message info keys: {list(message_info.keys())}")
+-    whatsapp.send_message(phone_number, "🔍 Searching for similar products... Please wait.")
++        logger.error(f"Error fetching chat history: {e}")
++        return jsonify({"success": False, "error": str(e)}), 500
+ 
++@app.route('/api/chats/<phone_number>/send', methods=['POST'])
++def api_send_message(phone_number):
++    """Send manual message via WhatsApp API"""
+     try:
+-        # 1. Extract Image Data
+-        image_data = None
+-
+-        # PRIORITY 0: Check if base64 is directly provided (Evolution API often does this if configured)
+-        # This is usually higher quality than jpegThumbnail
+-        if 'base64' in message_info:
+-            logger.info("✅ Found base64 in message_info (HIGHEST QUALITY)")
+-            try:
+-                image_data = base64.b64decode(message_info['base64'])
+-                logger.info(f"✅ Decoded base64 from message_info, size: {len(image_data)} bytes")
+-            except Exception as e:
+-                logger.error(f"❌ Error decoding base64: {e}")
+-                image_data = None
+-
+-        # If no base64, try to download from URL (if public) or handle otherwise
+-        elif 'url' in message_info:
+-            logger.info("✅ Found url in message_info, attempting download...")
+-            img_url = message_info['url']
+-            try:
+-                # This might fail if the URL requires auth, but worth a try if Evolution proxies it
+-                img_response = requests.get(img_url, timeout=10)
+-                if img_response.status_code == 200:
+-                    image_data = img_response.content
+-                    logger.info(f"✅ Downloaded image from URL, size: {len(image_data)} bytes")
+-                else:
+-                    logger.warning(f"❌ Failed to download from URL, status: {img_response.status_code}")
+-            except Exception as e:
+-                logger.error(f"❌ Failed to download image from URL: {e}")
+-
+-        # If still no image data, try to get it from the message object directly (standard WA structure)
+-        if not image_data and 'imageMessage' in message_info:
+-             logger.info("✅ Found imageMessage in message_info")
+-             img_msg = message_info['imageMessage']
+-             logger.info(f"🔍 ImageMessage keys: {list(img_msg.keys())}")
+-             
+-             # PRIORITY 1: Try jpegThumbnail first (it's already decrypted!)
+-             if 'jpegThumbnail' in img_msg:
+-                 try:
+-                     logger.info("📥 Using jpegThumbnail (pre-decrypted)")
+-                     thumbnail = img_msg['jpegThumbnail']
+-                     logger.info(f"🔍 jpegThumbnail type: {type(thumbnail)}")
+-                     
+-                     # Check if it's a dict with numeric keys (byte array as dict)
+-                     if isinstance(thumbnail, dict):
+-                         # Check if keys are numeric (array-like dict)
+-                         first_key = next(iter(thumbnail.keys())) if thumbnail else None
+-                         if first_key and first_key.isdigit():
+-                             logger.info(f"🔍 jpegThumbnail is byte array as dict (length: {len(thumbnail)})")
+-                             # Convert dict to bytes array
+-                             byte_array = [thumbnail[str(i)] for i in range(len(thumbnail))]
+-                             image_data = bytes(byte_array)
+-                             logger.info(f"✅ Converted dict to bytes, size: {len(image_data)} bytes")
+-                         elif 'data' in thumbnail:
+-                             thumbnail = thumbnail['data']
+-                         elif 'base64' in thumbnail:
+-                             thumbnail = thumbnail['base64']
+-                     
+-                     # If not already converted, try other formats
+-                     if not image_data:
+-                         if isinstance(thumbnail, str):
+-                             image_data = base64.b64decode(thumbnail)
+-                             logger.info(f"✅ Decoded jpegThumbnail from base64, size: {len(image_data)} bytes")
+-                         elif isinstance(thumbnail, bytes):
+-                             image_data = thumbnail
+-                             logger.info(f"✅ Got jpegThumbnail as bytes, size: {len(image_data)} bytes")
+-                         else:
+-                             logger.error(f"❌ jpegThumbnail is unexpected type: {type(thumbnail)}")
+-                 except Exception as e:
+-                     logger.error(f"❌ Error processing jpegThumbnail: {e}")
+-             
+-             # PRIORITY 2: Try URL download (but note: it's encrypted and needs decryption)
+-             if not image_data:
+-                 logger.warning("⚠️ jpegThumbnail not available or failed")
+-                 logger.warning("⚠️ URL-downloaded images from WhatsApp are encrypted and require decryption")
+-                 logger.warning("⚠️ Skipping URL download - would need mediaKey to decrypt")
+-                 # Note: The URL image is encrypted. To use it, you'd need to:
+-                 # 1. Download the encrypted data
+-                 # 2. Use mediaKey + fileEncSha256 to decrypt it
+-                 # This requires WhatsApp's encryption libraries
+-
+-        if not image_data:
+-            logger.error(f"Could not extract image data. Keys in message_info: {list(message_info.keys())}")
+-            if 'imageMessage' in message_info:
+-                 logger.error(f"Keys in imageMessage: {list(message_info['imageMessage'].keys())}")
++        data = request.json
++        message = data.get('message')
++        if not message:
++            return jsonify({"success": False, "error": "Message content is required"}), 400
+             
+-            whatsapp.send_message(phone_number, "⚠️ Sorry, I couldn't process this image. Please try again.")
+-            return
+-
+-        # 2. Call Image Identifier API
+-        IMAGE_API_URL = os.getenv("IMAGE_IDENTIFIER_API_URL", "http://image_identifier_api:8002")
+-        files = {'file': ('query_image.jpg', image_data, 'image/jpeg')}
+-
+-        response = requests.post(f"{IMAGE_API_URL}/search", files=files, timeout=30)
+-
+-        if response.status_code == 200:
+-            result = response.json()
+-            status = result.get('status')
+-
+-            if status in ['exact_match', 'match_found']:
+-                # Found a match
+-                product_name = result.get('product_name')
+-                price = result.get('price')
+-                product_url = result.get('product_url')
+-                confidence = result.get('confidence', 'unknown')
+-
+-                # Construct message
+-                msg = f"""🎉 *Product Found!* (Confidence: {confidence.upper()})
+-📦 *{product_name}*
+-💰 {price}
+-🔗 {product_url}"""
+-
+-                # Add similar results if available
+-                top_results = result.get('top_5_results', [])
+-                if top_results and len(top_results) > 1:
+-                    msg += "\n*Also similar:*\n"
+-                    for idx, res in enumerate(top_results[1:4], 1):  # Show next 3
+-                        msg += f"{idx}. {res['product_name']} ({res.get('price', 'N/A')})\n"
+-                        msg += f"   🔗 {res['product_url']}\n"
+-
+-                whatsapp.send_message(phone_number, msg)
+-
+-                # Send the matched image back as confirmation (optional, but good UX)
+-                matched_image_url = result.get('matched_image_url')
+-                if matched_image_url:
+-                    whatsapp.send_media_via_url(phone_number, matched_image_url, "✅ Here is the matched product", "image")
+-
+-            else:
+-                whatsapp.send_message(phone_number, "❌ Sorry, I couldn't find an exact match for this product.")
+-
+-                # Show top guesses anyway if they exist
+-                top_results = result.get('top_5_results', [])
+-                if top_results:
+-                    msg = """*Here are the closest matches I found:*
+-
+-"""
+-                    for idx, res in enumerate(top_results[:3], 1):
+-                        msg += f"{idx}. {res['product_name']} ({res.get('price', 'N/A')})\n"
+-                        msg += f"   🔗 {res['product_url']}\n"
+-                    whatsapp.send_message(phone_number, msg)
+-
++        # Send message
++        from whatsapp_helper import send_whatsapp_message
++        success = send_whatsapp_message(phone_number, message)
++        
++        if success:
++            # Save to conversation history
++            conversation_manager.save_message(phone_number, "assistant", message)
++            
++            # Broadcast via socket
++            if 'socketio' in globals():
++                socketio.emit('new_message', {
++                    "phone_number": phone_number,
++                    "role": "assistant",
++                    "content": message,
++                    "timestamp": datetime.now().isoformat()
++                })
++                
++            return jsonify({"success": True, "message": "Message sent successfully"}), 200
+         else:
+-            logger.error(f"Image API Error: {response.text}")
+-            whatsapp.send_message(phone_number, "⚠️ Technical error identifying the image.")
++            return jsonify({"success": False, "error": "Failed to send WhatsApp message"}), 500
++            
++    except Exception as e:
++        logger.error(f"Error sending message via API: {e}")
++        return jsonify({"success": False, "error": str(e)}), 500
+ 
++@app.route('/api/orders', methods=['GET'])
++def api_get_orders():
++    """Fetch recent orders"""
++    try:
++        limit = int(request.args.get('limit', 100))
++        # Fetch orders from db.orders
++        orders_cursor = conversation_manager.db.orders.find().sort("timestamp", -1).limit(limit)
++        orders = []
++        for order in orders_cursor:
++            # Convert ObjectId to string
++            order['_id'] = str(order['_id'])
++            orders.append(order)
++            
++        return jsonify({"success": True, "orders": orders}), 200
+     except Exception as e:
+-        logger.error(f"Error handling image message: {e}")
+-        whatsapp.send_message(phone_number, "⚠️ An error occurred while processing your image.")
++        logger.error(f"Error fetching orders: {e}")
++        return jsonify({"success": False, "error": str(e)}), 500
+ 
++@app.route('/api/customers', methods=['GET'])
++def api_get_customers():
++    """Fetch unique customers with export support"""
++    try:
++        export_format = request.args.get('export', 'json')
++        
++        # Aggregate unique customers from orders collection
++        pipeline = [
++            {"$match": {"customer_name": {"$exists": True, "$ne": ""}}},
++            {"$group": {
++                "_id": "$phone_number",
++                "name": {"$first": "$customer_name"},
++                "last_order_date": {"$max": "$timestamp"},
++                "total_orders": {"$sum": 1},
++                "email": {"$first": "$email"},
++                "address": {"$first": "$address"}
++            }},
++            {"$sort": {"last_order_date": -1}}
++        ]
++        
++        customers = list(conversation_manager.db.orders.aggregate(pipeline))
++        result = []
++        for c in customers:
++            result.append({
++                "phone_number": c['_id'],
++                "name": c.get('name', ''),
++                "last_order_date": c.get('last_order_date'),
++                "total_orders": c.get('total_orders', 0),
++                "email": c.get('email', ''),
++                "address": c.get('address', '')
++            })
++            
++        if export_format == 'csv':
++            si = io.StringIO()
++            writer = csv.DictWriter(si, fieldnames=["name", "phone_number", "email", "total_orders", "last_order_date", "address"])
++            writer.writeheader()
++            writer.writerows(result)
++            output = si.getvalue()
++            
++            from flask import Response
++            return Response(
++                output,
++                mimetype="text/csv",
++                headers={"Content-disposition": "attachment; filename=customers.csv"}
++            )
++            
++        return jsonify({"success": True, "customers": result}), 200
++    except Exception as e:
++        logger.error(f"Error fetching customers: {e}")
++        return jsonify({"success": False, "error": str(e)}), 500
+ 
+ # ============================================================================
+-# HEALTH CHECK
++# WEBHOOK HANDLERS
+ # ============================================================================
+ 
+ @app.route('/health', methods=['GET'])
+ def health():
++    """Health check endpoint"""
+     return jsonify({"status": "ok"}), 200
+ 
+-# ============================================================================
+-# WEBHOOK ENDPOINT
+-# ============================================================================
+-
+-@app.route('/webhook', methods=['POST'])
+-def webhook():
+-    """Handle incoming WhatsApp messages"""
++@app.route('/stats', methods=['GET'])
++def stats():
++    """Get real-time statistics"""
+     try:
+-        data = request.json
+-        if data.get('event') == 'messages.upsert':
+-            message_data = data.get('data', {})
+-            message_info = message_data.get('message', {})
+-            key_info = message_data.get('key', {})
+-            from_me = key_info.get('fromMe', False)
+-            remote_jid = key_info.get('remoteJid', '')
+-
+-            if from_me or not remote_jid: return jsonify({"status": "success"}), 200
+-
+-            phone_number = remote_jid.split('@')[0]
+-
+-            # Check for Image Message
+-            # Evolution API structure might vary, checking multiple places
+-            is_image = False
+-            msg_type = message_data.get('messageType', '')
+-
+-            if msg_type == 'imageMessage' or 'imageMessage' in message_info:
+-                is_image = True
+-            elif 'ephemeralMessage' in message_info:
+-                if 'imageMessage' in message_info['ephemeralMessage'].get('message', {}):
+-                    is_image = True
+-                    # Normalize structure
+-                    message_info = message_info['ephemeralMessage']['message']['imageMessage']
+-
+-            if is_image and not from_me:
+-                # Pass the correct data part that contains 'base64' or 'url'
+-                # Evolution often puts 'base64' in the root of 'data' or inside 'message' depending on config
+-                # We'll pass both `message_data` (root) and `message_info` (nested) merged or just handle in function
+-                # Ideally, look for where base64 is.
+-
+-                logger.info(f"🖼️ Image message detected, preparing to handle...")
+-                logger.info(f"🔍 message_data keys: {list(message_data.keys())}")
+-                
+-                # Checking if base64 is at root data level (common in Evolution)
+-                payload_to_pass = message_info
+-                if 'base64' in message_data:
+-                    logger.info("✅ base64 found in message_data root")
+-                    payload_to_pass = message_data # Use root data if it has base64
+-                else:
+-                    logger.info("⚠️ base64 NOT in message_data root, using message_info")
+-
+-                handle_image_message(phone_number, payload_to_pass, INSTANCE_NAME)
+-                return jsonify({"status": "success"}), 200
+-
+-            # Handle Text Messages
+-            conversation = (
+-                message_info.get('conversation') or
+-                message_info.get('extendedTextMessage', {}).get('text', '')
+-            )
+-
+-            if not from_me and conversation:
+-                logger.info(f"Message from {phone_number}: {conversation[:50]}...")
+-
+-                # ===== CHECK IF USER WANTS MORE PRODUCTS (AI-BASED) =====
+-                # First check if there's a pending search context
+-                search_ctx = orchestrator.get_search_context(phone_number)
++        all_stats = bot_monitor.get_all_stats()
++        return jsonify(all_stats), 200
++    except Exception as e:
++        logger.error(f"Error getting stats: {e}")
++        return jsonify({"error": str(e)}), 500
++
++@app.route('/dashboard', methods=['GET'])
++def dashboard():
++    """Simple monitoring dashboard"""
++    html = """
++    <!DOCTYPE html>
++    <html>
++    <head>
++        <title>WatchVine Bot Monitor</title>
++        <meta charset="UTF-8">
++        <meta name="viewport" content="width=device-width, initial-scale=1.0">
++        <style>
++            * { margin: 0; padding: 0; box-sizing: border-box; }
++            body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #0f172a; color: #e2e8f0; padding: 20px; }
++            .container { max-width: 1400px; margin: 0 auto; }
++            h1 { color: #38bdf8; margin-bottom: 10px; font-size: 2em; }
++            .subtitle { color: #94a3b8; margin-bottom: 30px; }
++            .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; margin-bottom: 30px; }
++            .card { background: #1e293b; border-radius: 12px; padding: 24px; border: 1px solid #334155; }
++            .card h2 { color: #38bdf8; margin-bottom: 16px; font-size: 1.2em; }
++            .stat { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid #334155; }
++            .stat:last-child { border-bottom: none; }
++            .stat-label { color: #94a3b8; font-size: 0.95em; }
++            .stat-value { color: #38bdf8; font-weight: bold; font-size: 1.3em; }
++            .badge { display: inline-block; padding: 4px 12px; border-radius: 12px; font-size: 0.85em; font-weight: 600; }
++            .badge-success { background: #065f46; color: #10b981; }
++            .badge-warning { background: #92400e; color: #fbbf24; }
++            .badge-info { background: #1e3a8a; color: #60a5fa; }
++            .progress { background: #334155; height: 8px; border-radius: 4px; overflow: hidden; margin-top: 8px; }
++            .progress-bar { background: linear-gradient(90deg, #38bdf8, #06b6d4); height: 100%; transition: width 0.3s; }
++            .refresh-btn { background: #38bdf8; color: #0f172a; border: none; padding: 12px 24px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 1em; margin-bottom: 20px; }
++            .refresh-btn:hover { background: #0ea5e9; }
++            .timestamp { color: #64748b; font-size: 0.85em; margin-top: 20px; text-align: center; }
++            @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
++            .loading { animation: pulse 1.5s ease-in-out infinite; }
++        </style>
++    </head>
++    <body>
++        <div class="container">
++            <h1>⌚ WatchVine Bot Monitor</h1>
++            <p class="subtitle">Real-time monitoring dashboard</p>
++            
++            <button class="refresh-btn" onclick="loadStats()">🔄 Refresh Data</button>
++            
++            <div id="dashboard" class="loading">Loading...</div>
++            <div class="timestamp" id="timestamp"></div>
++        </div>
++        
++        <script>
++            function formatNumber(num) {
++                return num.toLocaleString();
++            }
++            
++            function loadStats() {
++                document.getElementById('dashboard').classList.add('loading');
++                fetch('/stats')
++                    .then(response => response.json())
++                    .then(data => {
++                        renderDashboard(data);
++                        document.getElementById('dashboard').classList.remove('loading');
++                        document.getElementById('timestamp').textContent = 'Last updated: ' + new Date().toLocaleString();
++                    })
++                    .catch(error => {
++                        document.getElementById('dashboard').innerHTML = '<div class="card"><p style="color: #ef4444;">Error loading data: ' + error.message + '</p></div>';
++                        document.getElementById('dashboard').classList.remove('loading');
++                    });
++            }
++            
++            function renderDashboard(data) {
++                const products = data.products;
++                const conversations = data.conversations;
++                const searches = data.searches;
++                const system = data.system;
+                 
+-                if search_ctx and search_ctx.get('sent_count', 0) < search_ctx.get('total_found', 0):
+-                    # User has pending products - check if they want to see more using AI
+-                    keyword = search_ctx.get('keyword', '')
+-                    sent_count = search_ctx.get('sent_count', 0)
+-                    total_found = search_ctx.get('total_found', 0)
+-                    
+-                    logger.info(f"📋 Pending products context: {keyword} ({sent_count}/{total_found})")
+-                    logger.info(f"🤖 Asking AI to check if user wants more products...")
+-                    
+-                    # Use AI to detect if user wants more (backend classifier uses search_context automatically)
+-                    action, metadata = orchestrator.analyze_message(conversation, phone_number)
+-                    
+-                    logger.info(f"Action: {action}")
+-                    
+-                    # If AI detected user wants more from current search
+-                    if action == 'show_more':
+-                        logger.info(f"🤖 AI detected: User wants to see more {keyword} products!")
+-                        logger.info(f"📊 Current progress: {sent_count}/{total_found} products already sent")
+-                        
+-                        # Check if there are more products to send
+-                        if sent_count >= total_found:
+-                            logger.warning(f"⚠️ No more products! Already sent all {total_found} products")
+-                            whatsapp.send_message(phone_number, f"😔 Sorry, you've seen all {total_found} {keyword} products we have!")
+-                            return jsonify({"status": "success"}), 200
++                const html = `
++                    <div class="grid">
++                        <div class="card">
++                            <h2>📦 Products</h2>
++                            <div class="stat">
++                                <span class="stat-label">Total Products</span>
++                                <span class="stat-value">${formatNumber(products.total_products)}</span>
++                            </div>
++                            <div class="stat">
++                                <span class="stat-label">Men's Watches</span>
++                                <span class="stat-value">${formatNumber(products.mens_watches)}</span>
++                            </div>
++                            <div class="stat">
++                                <span class="stat-label">Women's Watches</span>
++                                <span class="stat-value">${formatNumber(products.womens_watches)}</span>
++                            </div>
++                            <div class="stat">
++                                <span class="stat-label">Enhanced</span>
++                                <span class="stat-value">${products.enhancement_percentage}%</span>
++                            </div>
++                            <div class="progress">
++                                <div class="progress-bar" style="width: ${products.enhancement_percentage}%"></div>
++                            </div>
++                            <div class="stat">
++                                <span class="stat-label">AI Analyzed</span>
++                                <span class="stat-value">${products.ai_analysis_percentage}%</span>
++                            </div>
++                            <div class="progress">
++                                <div class="progress-bar" style="width: ${products.ai_analysis_percentage}%"></div>
++                            </div>
++                        </div>
+                         
+-                        # Send next batch of products (price filters from original search context if stored)
+-                        success, new_total, new_sent = send_product_images_v2(
+-                            keyword, phone_number, start_index=sent_count, batch_size=10,
+-                            min_price=search_ctx.get('min_price'), max_price=search_ctx.get('max_price'),
+-                            category_key=search_ctx.get('category_key')
+-                        )
++                        <div class="card">
++                            <h2>💬 Conversations</h2>
++                            <div class="stat">
++                                <span class="stat-label">Total Messages</span>
++                                <span class="stat-value">${formatNumber(conversations.total_conversations)}</span>
++                            </div>
++                            <div class="stat">
++                                <span class="stat-label">Last 24 Hours</span>
++                                <span class="stat-value">${formatNumber(conversations.recent_conversations_24h)}</span>
++                            </div>
++                            <div class="stat">
++                                <span class="stat-label">Unique Users</span>
++                                <span class="stat-value">${formatNumber(conversations.unique_users)}</span>
++                            </div>
++                            <div class="stat">
++                                <span class="stat-label">Active Users (24h)</span>
++                                <span class="stat-value">${formatNumber(conversations.recent_users_24h)}</span>
++                            </div>
++                        </div>
+                         
+-                        if success:
+-                            # Calculate cumulative sent count (previous + newly sent in this batch)
+-                            cumulative_sent = sent_count + new_sent
+-                            logger.info(f"✅ Sent {new_sent} more products. Total: {cumulative_sent}/{new_total}")
+-                            orchestrator.save_search_context(phone_number, keyword, new_total, cumulative_sent, 
+-                                                           min_price=search_ctx.get('min_price'), 
+-                                                           max_price=search_ctx.get('max_price'),
+-                                                           category_key=search_ctx.get('category_key'))
+-                        else:
+-                            logger.error(f"❌ Failed to send more products for {keyword}")
++                        <div class="card">
++                            <h2>🔍 Searches</h2>
++                            <div class="stat">
++                                <span class="stat-label">Total Searches</span>
++                                <span class="stat-value">${formatNumber(searches.total_searches)}</span>
++                            </div>
++                            ${searches.recent_searches.slice(0, 5).map(s => `
++                                <div class="stat">
++                                    <span class="stat-label">${s.query || 'Unknown'}</span>
++                                    <span class="badge badge-info">${s.products_found} found</span>
++                                </div>
++                            `).join('')}
++                        </div>
+                         
+-                        return jsonify({"status": "success"}), 200
+-                # ===== END PAGINATION CHECK =====
+-                else:
+-                    # No pending products - check if in question flow
+-                    user_state = orchestrator.user_states.get(phone_number)
+-                    
+-                    # Handle category selection response
+-                    if isinstance(user_state, dict) and user_state.get('waiting_for') == 'category_or_brand':
+-                        response = conversation.strip()
+-                        product_type = user_state.get('product_type', 'watch')
+-                        categories = user_state.get('categories', [])
++                        <div class="card">
++                            <h2>🏷️ Top Brands</h2>
++                            ${products.top_brands.slice(0, 8).map(b => `
++                                <div class="stat">
++                                    <span class="stat-label">${b.brand || 'Unknown'}</span>
++                                    <span class="stat-value">${formatNumber(b.count)}</span>
++                                </div>
++                            `).join('')}
++                        </div>
+                         
+-                        if response.isdigit():
+-                            selection = int(response)
+-                            if 1 <= selection <= len(categories):
+-                                category_key = categories[selection - 1]
+-                                logger.info(f"✅ User selected category: {category_key}")
+-                                
+-                                brand_message = f"Perfect! Now, would you like to see a specific brand or any brand?\n\n"
+-                                brand_message += f"Reply with:\n• Brand name (e.g., Rolex, Fossil, Casio)\n• 'Any' or 'Koi bhi' for random selection"
+-                                
+-                                orchestrator.user_states[phone_number] = {
+-                                    'waiting_for': 'brand_selection',
+-                                    'product_type': product_type,
+-                                    'category_key': category_key,
+-                                    'timestamp': time.time()
+-                                }
+-                                
+-                                whatsapp.send_message(phone_number, brand_message)
+-                                return jsonify({"status": "success"}), 200
+-                        else:
+-                            # User entered brand name directly
+-                            category_key = categories[0] if categories else 'mens_watch'
+-                            success, total_found, sent_count = send_product_images_v2(
+-                                response, phone_number, start_index=0, batch_size=10, category_key=category_key
+-                            )
+-                            if success:
+-                                orchestrator.save_search_context(phone_number, response, total_found, sent_count)
+-                            else:
+-                                whatsapp.send_message(phone_number, f"Sorry, no {response} {product_type}s found 😔")
+-                            del orchestrator.user_states[phone_number]
+-                            return jsonify({"status": "success"}), 200
+-                    
+-                    # Handle non-watch keyword search (for bags, sunglasses, shoes, etc.)
+-                    if isinstance(user_state, dict) and user_state.get('waiting_for') == 'non_watch_keyword_search':
+-                        keyword = conversation.strip().lower()
+-                        category_key = user_state.get('category_key')
+-                        min_price = user_state.get('min_price')
+-                        max_price = user_state.get('max_price')
++                        <div class="card">
++                            <h2>💰 Price Ranges</h2>
++                            ${products.price_ranges.map(p => `
++                                <div class="stat">
++                                    <span class="stat-label">${p.range || 'Unknown'}</span>
++                                    <span class="stat-value">${formatNumber(p.count)}</span>
++                                </div>
++                            `).join('')}
++                        </div>
+                         
+-                        logger.info(f"🛍️ Non-watch keyword search: keyword='{keyword}', category={category_key}")
+-                        
+-                        if keyword:
+-                            # Direct keyword search for non-watch products
+-                            success, total_found, sent_count = send_product_images_v2(
+-                                keyword, phone_number, start_index=0, batch_size=10, 
+-                                category_key=category_key, min_price=min_price, max_price=max_price
+-                            )
+-                            
+-                            if success:
+-                                logger.info(f"✅ Found {total_found} products for '{keyword}' in {category_key}")
+-                                orchestrator.save_search_context(phone_number, keyword, total_found, sent_count,
+-                                                               min_price=min_price, max_price=max_price,
+-                                                               category_key=category_key)
+-                            else:
+-                                logger.warning(f"⚠️ No products found for '{keyword}' in {category_key}")
+-                                whatsapp.send_message(phone_number, f"Sorry, no {keyword} {category_key.replace('_', ' ')} found 😔\n\nTry another keyword!")
+-                        else:
+-                            whatsapp.send_message(phone_number, "Please tell me what you're looking for! 😊")
+-                        
+-                        del orchestrator.user_states[phone_number]
+-                        return jsonify({"status": "success"}), 200
++                        <div class="card">
++                            <h2>🔧 System Health</h2>
++                            <div class="stat">
++                                <span class="stat-label">MongoDB</span>
++                                <span class="badge ${system.mongodb_status === 'connected' ? 'badge-success' : 'badge-warning'}">${system.mongodb_status}</span>
++                            </div>
++                            <div class="stat">
++                                <span class="stat-label">Status</span>
++                                <span class="badge ${system.system_status === 'healthy' ? 'badge-success' : 'badge-warning'}">${system.system_status}</span>
++                            </div>
++                            <div class="stat">
++                                <span class="stat-label">Needs Enhancement</span>
++                                <span class="stat-value">${formatNumber(system.products_needing_enhancement)}</span>
++                            </div>
++                        </div>
++                    </div>
++                `;
++                
++                document.getElementById('dashboard').innerHTML = html;
++            }
++            
++            // Load stats on page load
++            loadStats();
++            
++            // Auto-refresh every 30 seconds
++            setInterval(loadStats, 30000);
++        </script>
++    </body>
++    </html>
++    """
++    return html
++
++@app.route('/webhook', methods=['GET', 'POST'])
++def webhook():
++    """Handle WhatsApp Cloud API webhook verification (GET) and incoming messages (POST)."""
++    
++    # GET = Meta webhook verification
++    if request.method == 'GET':
++        mode = request.args.get('hub.mode')
++        token = request.args.get('hub.verify_token')
++        challenge = request.args.get('hub.challenge')
++        
++        if mode == 'subscribe' and token == WHATSAPP_VERIFY_TOKEN:
++            logger.info("✅ Webhook verified successfully")
++            return challenge, 200, {'Content-Type': 'text/plain'}
++        else:
++            logger.warning(f"⚠️ Webhook verification failed: mode={mode}, token={token}")
++            return "Forbidden", 403
++    
++    # POST = Incoming WhatsApp messages
++    """Handle incoming WhatsApp messages via Cloud API.
++    
++    Immediately returns 200 OK and processes message in background thread.
++    """
++    try:
++        data = request.json
++        
++        # WhatsApp Cloud API sends data in entry[].changes[].value
++        entries = data.get('entry', [])
++        if not entries:
++            return jsonify({"status": "ignored"}), 200
++        
++        for entry in entries:
++            for change in entry.get('changes', []):
++                value = change.get('value', {})
++                
++                # Only process messages, not statuses
++                if 'messages' not in value:
++                    continue
++                
++                messages = value.get('messages', [])
++                
++                for msg in messages:
++                    phone_number = msg.get('from', '')
++                    message_id = msg.get('id', '')
++                    msg_type = msg.get('type', '')
+                     
+-                    # Handle generic brand selection (for "man watches" type queries)
+-                    # Now the AI classifier will handle this via show_all_brands or find_product tools
+-                    # This state is kept for backward compatibility but logic moved to classifier
+-                    if isinstance(user_state, dict) and user_state.get('waiting_for') == 'generic_brand_selection':
+-                        response = conversation.strip().lower()
+-                        category_key = user_state.get('category_key')
+-                        min_price = user_state.get('min_price')
+-                        max_price = user_state.get('max_price')
+-                        
+-                        logger.info(f"💬 Generic brand selection state - passing to classifier for intelligent routing")
+-                        
+-                        # Let the classifier handle this response intelligently
+-                        # It will detect "sabhi", "all", "random", specific brands, etc.
+-                        action, metadata = orchestrator.analyze_message(response, phone_number)
+-                        logger.info(f"🤖 Classifier returned action: {action}")
+-                        
+-                        # Handle show_all_brands from classifier
+-                        if action == 'show_all_brands':
+-                            metadata['category_key'] = category_key
+-                            metadata['min_price'] = min_price
+-                            metadata['max_price'] = max_price
+-                            
+-                            logger.info(f"🎯 show_all_brands detected! Category: {category_key}")
+-                            priority_brands = ['fossil', 'rolex', 'armani', 'omega']
+-                            
+-                            whatsapp.send_message(phone_number, "🎉 Great! Showing you 2-3 products from our top brands...\n\nPlease wait... 📸")
+-                            
+-                            total_products_sent = 0
+-                            for brand in priority_brands:
+-                                success, total_found, sent_count = send_product_images_v2(
+-                                    brand, phone_number, start_index=0, batch_size=3, 
+-                                    category_key=category_key, min_price=min_price, max_price=max_price
+-                                )
+-                                if success:
+-                                    total_products_sent += sent_count
+-                                    time.sleep(2)
+-                            
+-                            if total_products_sent == 0:
+-                                whatsapp.send_message(phone_number, "Sorry, couldn't find products from these brands 😔")
+-                        
+-                        elif action == 'find_product':
+-                            # User wants a specific brand
+-                            keyword = metadata.get('keyword', '').strip()
+-                            if keyword:
+-                                success, total_found, sent_count = send_product_images_v2(
+-                                    keyword, phone_number, start_index=0, batch_size=10, category_key=category_key,
+-                                    min_price=min_price, max_price=max_price
+-                                )
+-                                if success:
+-                                    orchestrator.save_search_context(phone_number, keyword, total_found, sent_count)
+-                                else:
+-                                    whatsapp.send_message(phone_number, f"Sorry, no {keyword} {category_key.replace('_', ' ')}s found 😔")
+-                            else:
+-                                whatsapp.send_message(phone_number, "Please specify a brand name 😊")
+-                        else:
+-                            # AI chat response
+-                            ai_response = conversation_agent.get_response(response, phone_number)
+-                            whatsapp.send_message(phone_number, ai_response)
+-                        
+-                        del orchestrator.user_states[phone_number]
+-                        return jsonify({"status": "success"}), 200
+-                   
+-                    # Handle brand selection response (from category selection flow)
+-                    if isinstance(user_state, dict) and user_state.get('waiting_for') == 'brand_selection':
+-                        response = conversation.strip().lower()
+-                        category_key = user_state.get('category_key')
+-                        product_type = user_state.get('product_type', 'watch')
+-                        
+-                        if response in ['any', 'koi bhi', 'koi bhi chalega', 'random']:
+-                            from pymongo import MongoClient
+-                            MONGO_URI = os.getenv("MONGO_URI")
+-                            client = MongoClient(MONGO_URI)
+-                            db = client[os.getenv("DATABASE_NAME", "watchvine_refined")]
+-                            collection = db[os.getenv("COLLECTION_NAME", "products")]
+-                            
+-                            pipeline = [{"$match": {"category_key": category_key}}, {"$sample": {"size": 1}}]
+-                            random_product = list(collection.aggregate(pipeline))
+-                            
+-                            if random_product:
+-                                brand = random_product[0].get('name', '').split()[0]
+-                                success, total_found, sent_count = send_product_images_v2(
+-                                    brand, phone_number, start_index=0, batch_size=10, category_key=category_key
+-                                )
+-                                if success:
+-                                    orchestrator.save_search_context(phone_number, brand, total_found, sent_count)
+-                            else:
+-                                whatsapp.send_message(phone_number, f"Sorry, no products found 😔")
+-                        else:
+-                            success, total_found, sent_count = send_product_images_v2(
+-                                response, phone_number, start_index=0, batch_size=10, category_key=category_key
+-                            )
+-                            if success:
+-                                orchestrator.save_search_context(phone_number, response, total_found, sent_count)
+-                            else:
+-                                whatsapp.send_message(phone_number, f"Sorry, no {response} {product_type}s found 😔")
+-                        
+-                        del orchestrator.user_states[phone_number]
+-                        return jsonify({"status": "success"}), 200
++                    if not phone_number or not message_id:
++                        continue
+                     
+-                    # Normal flow - Analyze with Orchestrator (BackendToolClassifier)
+-                    action, metadata = orchestrator.analyze_message(conversation, phone_number)
+-                    logger.info(f"Action: {action}")
+-
+-                if action == 'show_all_brands':
+-                    category_key = metadata.get('category_key')
+-                    min_price = metadata.get('min_price')
+-                    max_price = metadata.get('max_price')
++                    # Deduplication check
++                    if conversation_manager.is_message_processed(message_id):
++                        logger.info(f"⏭️ Skipping already processed message: {message_id}")
++                        continue
+                     
+-                    logger.info(f"🎯 show_all_brands detected! Category: {category_key}")
++                    # Mark as processed immediately to prevent duplicates
++                    conversation_manager.mark_message_processed(message_id, phone_number)
+                     
+-                    # Prioritize top 4 brands: Fossil, Rolex, Armani, Omega
+-                    priority_brands = ['fossil', 'rolex', 'armani', 'omega']
++                    # Extract message content based on type
++                    message_text = None
++                    image_data = None
+                     
+-                    whatsapp.send_message(phone_number, "🎉 Great! Showing you 2-3 products from our top brands...\n\nPlease wait... 📸")
++                    if msg_type == 'text':
++                        message_text = msg.get('text', {}).get('body', '')
++                    elif msg_type == 'image':
++                        image_data = msg.get('image', {})
++                    else:
++                        logger.info(f"📎 Unsupported message type '{msg_type}' from {phone_number}")
++                        continue
+                     
+-                    total_products_sent = 0
+-                    for brand in priority_brands:
+-                        success, total_found, sent_count = send_product_images_v2(
+-                            brand, phone_number, start_index=0, batch_size=3, 
+-                            category_key=category_key, min_price=min_price, max_price=max_price
++                    # Submit to background queue — return 200 immediately
++                    if message_text:
++                        message_queue.submit(
++                            process_text_message, phone_number, message_text, message_id
+                         )
+-                        if success:
+-                            total_products_sent += sent_count
+-                            time.sleep(2)  # Small delay between brand batches
+-                    
+-                    if total_products_sent == 0:
+-                        whatsapp.send_message(phone_number, "Sorry, couldn't find products from these brands 😔")
+-                    
+-                    return jsonify({"status": "success"}), 200
++                    elif image_data:
++                        message_queue.submit(
++                            process_image_message, phone_number, image_data, message_id
++                        )
++        
++        return jsonify({"status": "ok"}), 200
++        
++    except Exception as e:
++        logger.error(f"❌ Webhook error: {e}", exc_info=True)
++        # Still return 200 to prevent WhatsApp from retrying
++        return jsonify({"status": "error"}), 200
+ 
+-                if action == 'find_product':
+-                    keyword = metadata.get('keyword', '').strip()
+-                    min_price = metadata.get('min_price')
+-                    max_price = metadata.get('max_price')
+-                    category_key = metadata.get('category_key')  # AI-detected category_key
+-                    
+-                    # WATCH-SPECIFIC LOGIC: If keyword is empty but category_key exists (generic search like "man watches")
+-                    # Ask user which brand they prefer instead of showing all
+-                    # This ONLY applies to watches - other products allow direct keyword search
+-                    watch_categories = ['mens_watch', 'womens_watch', 'mens_watches', 'womens_watches', 'men_watch', 'women_watch']
+-                    
+-                    if not keyword and category_key and category_key in watch_categories:
+-                        logger.info(f"🔍 Generic WATCH category search detected: {category_key}")
+-                        logger.info(f"💬 Asking user to specify brand preference...")
+-                        
+-                        # Ask user which brand they prefer for WATCHES
+-                        brand_preference_msg = f"""Great! 👕 You're looking for {category_key.replace('_', ' ')}.
++# ============================================================================
++# BACKGROUND MESSAGE PROCESSING (runs in ThreadPoolExecutor)
++# ============================================================================
+ 
+-Which brand would you prefer?
++def process_text_message(phone_number: str, conversation: str, message_id: str):
++    """Process a text message in a background thread."""
++    try:
++        logger.info(f"📩 Processing message from {phone_number}: {conversation[:50]}...")
++        
++        # Save user message
++        conversation_manager.save_message(phone_number, "user", conversation)
++        
++        # Get conversation history
++        history = conversation_manager.get_conversation(phone_number, limit=10)
++        
++        # Check if user is in the middle of order collection
++        user_state = orchestrator.get_user_state(phone_number)
++        
++        if user_state.name == 'COLLECTING_DETAILS' or user_state.name == 'AWAITING_FINAL_CONFIRMATION':
++            _handle_order_collection(phone_number, conversation, user_state)
++            return
++        
++        # Classify intent using backend AI
++        classification = backend_classifier.analyze_and_classify(history, conversation, phone_number)
++        tool = classification.get('tool', 'ai_chat')
++        
++        logger.info(f"🔧 Classified as: {tool}")
++        
++        # Handle based on tool classification
++        if tool == 'find_product' or tool == 'text_product_search':
++            _handle_product_search(phone_number, conversation, classification)
++        
++        elif tool == 'show_more':
++            _handle_show_more(phone_number)
++        
++        elif tool == 'greeting':
++            _handle_greeting(phone_number)
++        
++        elif tool == 'save_data_to_google_sheet':
++            _handle_save_order(phone_number, classification)
++        
++        else:
++            # Default AI chat
++            response = orchestrator.handle_general_chat(phone_number, conversation, history)
++            send_whatsapp_message(phone_number, response)
++            conversation_manager.save_message(phone_number, "assistant", response)
++        
++    except Exception as e:
++        logger.error(f"❌ Error processing text message from {phone_number}: {e}", exc_info=True)
++        try:
++            send_whatsapp_message(phone_number, "માફ કરશો, સમસ્યા આવી.\n\nSorry, something went wrong. Please try again.")
++        except Exception:
++            pass
+ 
+-Popular Options:
+-1. 🏆 *Fossil* - Classic & Affordable
+-2. ⌚ *Rolex* - Premium & Luxury
+-3. 🎨 *Armani* - Stylish & Elegant
+-4. ⏱️ *Omega* - Quality & Precision
+ 
+-Or reply with:
+-• Any specific brand name (Casio, TAG Heuer, Patek Philippe, etc.)
+-• 'All' or 'Sabhi' to see 2-3 watches from each top brand
+-• 'Random' or 'Koi bhi' for random selection"""
+-                        
+-                        orchestrator.user_states[phone_number] = {
+-                            'waiting_for': 'generic_brand_selection',
+-                            'category_key': category_key,
+-                            'min_price': min_price,
+-                            'max_price': max_price,
+-                            'timestamp': time.time()
+-                        }
+-                        
+-                        whatsapp.send_message(phone_number, brand_preference_msg)
+-                        return jsonify({"status": "success"}), 200
+-                    
+-                    # NON-WATCH PRODUCTS: If keyword is empty but category_key exists for NON-WATCH items
+-                    # Ask for category selection but allow direct search (no brand required)
+-                    if not keyword and category_key and category_key not in watch_categories:
+-                        logger.info(f"🛍️ Generic NON-WATCH category search detected: {category_key}")
+-                        
+-                        # For non-watch products, just ask to narrow down or search directly
+-                        category_names = {
+-                            'handbag': 'Hand Bags',
+-                            'sunglass': 'Sunglasses',
+-                            'mens_sunglass': "Men's Sunglasses",
+-                            'womens_sunglass': "Ladies' Sunglasses",
+-                            'shoes': 'Shoes',
+-                            'mens_shoes': "Men's Shoes",
+-                            'womens_shoes': "Ladies' Shoes",
+-                            'loafers': 'Loafers',
+-                            'flipflops': 'Flip-Flops',
+-                            'wallet': 'Wallets',
+-                            'bracelet': 'Bracelets'
+-                        }
+-                        
+-                        cat_display = category_names.get(category_key, category_key.replace('_', ' '))
+-                        
+-                        category_msg = f"""Great! We have {cat_display} in our collection.
++def process_image_message(phone_number: str, image_data: dict, message_id: str):
++    """Process an image message in a background thread.
++    
++    WhatsApp Cloud API provides image as a media ID, which we need to download.
++    """
++    try:
++        logger.info(f"📸 Processing image from {phone_number}")
++        
++        media_id = image_data.get('id')
++        if not media_id:
++            logger.error("No media ID in image data")
++            send_whatsapp_message(phone_number, "માફ કરશો, તસવીર પ્રોસેસ કરવામાં સમસ્યા છે.\n\nSorry, couldn't process the image.")
++            return
++        
++        # Step 1: Get the media URL from WhatsApp
++        from whatsapp_helper import WHATSAPP_ACCESS_TOKEN, WHATSAPP_API_VERSION
++        media_url_response = requests.get(
++            f"https://graph.facebook.com/{WHATSAPP_API_VERSION}/{media_id}",
++            headers={"Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}"},
++            timeout=10
++        )
++        
++        if media_url_response.status_code != 200:
++            logger.error(f"Failed to get media URL: {media_url_response.text}")
++            send_whatsapp_message(phone_number, "We will connect you soon for giving information regarding provided image.\n\n Thank you, WatchVine Team.")
++            return
++        
++        download_url = media_url_response.json().get('url')
++        
++        # Step 2: Download the actual image
++        image_response = requests.get(
++            download_url,
++            headers={"Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}"},
++            timeout=30
++        )
++        
++        if image_response.status_code != 200:
++            logger.error(f"Failed to download media: {image_response.status_code}")
++            send_whatsapp_message(phone_number, "We will connect you soon for giving information regarding provided image.\n\n Thank you, WatchVine Team.")
++            return
++        
++        image_bytes = image_response.content
++        logger.info(f"📥 Downloaded image: {len(image_bytes)} bytes")
++        
++        # Step 3: Process and send to image identifier
++        import io
++        from PIL import Image
++        
++        image_bytes_io = io.BytesIO(image_bytes)
++        img = Image.open(image_bytes_io)
++        
++        if img.mode != 'RGB':
++            img = img.convert('RGB')
++        
++        output_bytes = io.BytesIO()
++        img.save(output_bytes, format='JPEG', quality=95)
++        output_bytes.seek(0)
++        
++        logger.info(f"✅ Image processed: {img.size}, mode: {img.mode}")
++        
++        # Call image identifier service
++        image_identifier_url = "http://watchvine_image_identifier:8002/search"
++        files = {'file': ('watch_image.jpg', output_bytes, 'image/jpeg')}
++        
++        logger.info("📤 Sending image to identifier service...")
++        response = requests.post(image_identifier_url, files=files, timeout=30)
++        
++        logger.info(f"📊 Image identifier response: {response.status_code}")
++        
++        if response.status_code == 200:
++            result = response.json()
++            logger.info(f"✅ Image identification result: {result.get('status')}")
++            
++            if result.get('status') == 'exact_match':
++                product_name = result.get('product_name')
++                product_url = result.get('product_url')
++                price = result.get('price', 'N/A')
++                
++                msg = f"""✅ આ ઘડિયાળ મળી ગઈ! / Watch Found!
+ 
+-You can:
+-1. Tell me what style/color/material you prefer (e.g., 'black', 'leather', 'formal', 'casual')
+-2. Or just type a keyword to search!
++📦 {product_name}
++💰 Price: ₹{price}
++🔗 {product_url}
+ 
+-What would you like? 😊"""
+-                        
+-                        orchestrator.user_states[phone_number] = {
+-                            'waiting_for': 'non_watch_keyword_search',
+-                            'category_key': category_key,
+-                            'min_price': min_price,
+-                            'max_price': max_price,
+-                            'timestamp': time.time()
+-                        }
+-                        
+-                        whatsapp.send_message(phone_number, category_msg)
+-                        return jsonify({"status": "success"}), 200
+-                    
+-                    # If still no keyword, cannot search
+-                    if not keyword:
+-                        logger.warning("⚠️ No keyword provided")
+-                        whatsapp.send_message(phone_number, "Please specify what product you're looking for 😊")
+-                        return jsonify({"status": "success"}), 200
+-                    
+-                    logger.info(f"🔍 Product search: '{keyword}' | Category: {category_key}")
++શું તમે આ ઓર્ડર કરવા માંગો છો?
++Would you like to order this?"""
++                send_whatsapp_message(phone_number, msg)
++            
++            elif result.get('status') in ['similar_matches', 'match_found']:
++                top_5 = result.get('top_5_results', []) or result.get('matches', [])
++                
++                if top_5:
++                    products = [{
++                        'name': m.get('product_name'),
++                        'url': m.get('product_url'),
++                        'price': m.get('price', 'N/A'),
++                        'image_urls': [m.get('image_url', '')],
++                        'similarity': m.get('similarity_score', m.get('similarity', 0))
++                    } for m in top_5]
+                     
+-                    # OLD WORKING SEARCH with category filtering
+-                    success, total_found, sent_count = send_product_images_v2(
+-                        keyword, phone_number, start_index=0, batch_size=10,
+-                        min_price=min_price, max_price=max_price, category_key=category_key
+-                    )
++                    success, total, sent = send_product_results(phone_number, products, "image search", start_index=0, batch_size=10)
+                     if success:
+-                        orchestrator.save_search_context(phone_number, keyword, total_found, sent_count)
+-                    else:
+-                        whatsapp.send_message(phone_number, f"Sorry, no products found for '{keyword}' 😔")
++                        conversation_manager.save_search_context(phone_number, "image search", products, sent_count=sent)
++                else:
++                    send_whatsapp_message(phone_number, "😔 આ તસવીર માટે કોઈ મેચિંગ ઘડિયાળ મળી નથી.\n\nSorry, no matching watches found for this image. Try searching by brand name!")
++            else:
++                send_whatsapp_message(phone_number, "😔 આ તસવીર માટે કોઈ મેચિંગ ઘડિયાળ મળી નથી.\n\nSorry, no matching watches found for this image. Try searching by brand name!")
++        else:
++            logger.error(f"Image identifier error: {response.status_code} - {response.text}")
++            send_whatsapp_message(phone_number, "We will connect you soon for giving information regarding provided image.\n\n Thank you, WatchVine Team.")
++    
++    except Exception as e:
++        logger.error(f"❌ Error processing image from {phone_number}: {e}", exc_info=True)
++        try:
++            send_whatsapp_message(phone_number, "We will connect you soon for giving information regarding provided image.\n\n Thank you, WatchVine Team.")
++        except Exception:
++            pass
+ 
+-                elif action == 'ask_category_selection':
+-                    # User asked for generic product (e.g., "show me watches")
+-                    # Ask for category selection (mens/womens)
+-                    product_type = metadata.get('product_type', 'watch')
+-                    
+-                    # Get available categories for this product type
+-                    if product_type == 'watch':
+-                        categories_available = ["Men's Watches", "Ladies' Watches"]
+-                        category_keys = ["mens_watch", "womens_watch"]
+-                    elif product_type == 'sunglasses':
+-                        categories_available = ["Men's Sunglasses", "Ladies' Sunglasses"]
+-                        category_keys = ["mens_sunglasses", "womens_sunglasses"]
+-                    elif product_type == 'shoes':
+-                        categories_available = ["Men's Shoes", "Ladies' Shoes"]
+-                        category_keys = ["mens_shoes", "womens_shoes"]
+-                    elif product_type == 'bag':
+-                        categories_available = ["Hand Bags"]
+-                        category_keys = ["handbag"]
+-                    else:
+-                        categories_available = ["Available Products"]
+-                        category_keys = [product_type]
+-                    
+-                    # Build category selection message
+-                    message = f"Great! We have {product_type}s in these categories:\n\n"
+-                    for idx, cat in enumerate(categories_available, 1):
+-                        message += f"{idx}. {cat}\n"
+-                    message += f"\nPlease select a category (1-{len(categories_available)}) or specify a brand name (e.g., Rolex, Fossil, Casio)."
+-                    
+-                    # Store context for next message
+-                    orchestrator.user_states[phone_number] = {
+-                        'waiting_for': 'category_or_brand',
+-                        'product_type': product_type,
+-                        'categories': category_keys,
+-                        'timestamp': time.time()
+-                    }
+-                    
+-                    whatsapp.send_message(phone_number, message)
+-                    logger.info(f"📋 Asked category selection for {product_type}")
+-
+-                elif action == 'find_product_by_range':
+-                    # Price range search - call text_search_api endpoint
+-                    category = metadata.get('category', 'watches')
+-                    min_price = metadata.get('min_price')
+-                    max_price = metadata.get('max_price')
+-                    product_name = metadata.get('product_name', f"₹{min_price}-₹{max_price} {category}")
+-                    
+-                    logger.info(f"💰 PRICE RANGE SEARCH: {category} between ₹{min_price} - ₹{max_price}")
+-                    
+-                    try:
+-                        # Call text_search_api range search endpoint
+-                        import requests
+-                        from concurrent.futures import ThreadPoolExecutor, as_completed
+-                        
+-                        text_search_url = os.getenv('TEXT_SEARCH_API_URL', 'http://localhost:8001')
+-                        response = requests.post(
+-                            f"{text_search_url}/search/range",
+-                            json={
+-                                "category": category,
+-                                "min_price": min_price,
+-                                "max_price": max_price,
+-                                "max_results": 50
+-                            },
+-                            timeout=30
+-                        )
+-                        
+-                        if response.status_code == 200:
+-                            search_result = response.json()
+-                            if search_result.get('status') == 'success':
+-                                all_products = search_result.get('products', [])
+-                                total_found = search_result.get('total_products', 0)
+-                                
+-                                logger.info(f"✅ Found {total_found} products in {category} range ₹{min_price}-{max_price}")
+-                                
+-                                # Send products to user (batch of 10)
+-                                if all_products:
+-                                    batch_size = 10
+-                                    products_to_send = all_products[:batch_size]
+-                                    sent_count = len(products_to_send)
+-                                    
+-                                    # Send intro message
+-                                    intro_msg = f"""🎉 Found {total_found} products in {category} (₹{min_price}-₹{max_price})
+-Showing {sent_count} products... Please wait 📸"""
+-                                    whatsapp.send_message(phone_number, intro_msg)
+-                                    
+-                                    # Send each product
+-                                    def send_single_product(idx, product):
+-                                        product_name_item = product.get('product_name', 'Unknown')
+-                                        price = product.get('price', 'N/A')
+-                                        product_url = product.get('product_url', '')
+-                                        images = product.get('images', [])
+-                                        
+-                                        if not images: return False
+-                                        
+-                                        try:
+-                                            caption = f"📦 {product_name_item}\n💰 ₹{price}"
+-                                            if product_url: caption += f"\n🔗 {product_url}"
+-                                            if len(images) > 1: caption += f"\n\n📸 {len(images)} images available"
+-                                            
+-                                            return whatsapp.forward_media(phone_number, images[0], caption, "image")
+-                                        except Exception as e:
+-                                            logger.error(f"Error sending product {idx}: {e}")
+-                                            return False
+-                                    
+-                                    success_count = 0
+-                                    with ThreadPoolExecutor(max_workers=3) as executor:
+-                                        futures = [executor.submit(send_single_product, idx, prod)
+-                                                  for idx, prod in enumerate(products_to_send, 1)]
+-                                        for future in as_completed(futures):
+-                                            if future.result(): success_count += 1
+-                                    
+-                                    # Cache products for pagination
+-                                    orchestrator.cache_product_data(phone_number, all_products)
+-                                    
+-                                    if success_count > 0:
+-                                        orchestrator.save_search_context(phone_number, product_name, total_found, sent_count)
+-                                        
+-                                        # Send completion message
+-                                        if sent_count < total_found:
+-                                            completion_msg = f"""બીજી પ્રોડક્ટ પણ છે અમારી પાસે, જો તમારે જોવી હોય તો હું બતાવું? 😊
+-
+-તમે આ વૉચ બે રીતે ઓર્ડર કરી શકો છો
+-1. અમદાવાદ-બોપલ સ્થિત અમારી સ્ટોર પરથી સીધી આવીને લઈ શકો છો.
+-2. ઘર બેઠા Open Box Cash on Delivery દ્વારા પણ મંગાવી શકો છો.
+-3. બીજી watches જોવા માટે 'More' લખો.
+-તમને કયો વિકલ્પ વધુ યોગ્ય લાગે છે? કૃપા કરીને જણાવશો."""
+-                                        else:
+-                                            completion_msg = """તમે આ વૉચ બે રીતે ઓર્ડર કરી શકો છો
+-1. અમદાવાદ-બોપલ સ્થિત અમારી સ્ટોર પરથી સીધી આવીને લઈ શકો છો.
+-2. ઘર બેઠા Open Box Cash on Delivery દ્વારા પણ મંગાવી શકો છો.
+-3. બીજી watches જોવા માટે 'More' લખો.
+-તમને કયો વિકલ્પ વધુ યોગ્ય લાગે છે? કૃપા કરીને જણાવશો."""
+-                                        
+-                                        whatsapp.send_message(phone_number, completion_msg)
+-                                else:
+-                                    whatsapp.send_message(phone_number, f"❌ No products found in {category} between ₹{min_price} - ₹{max_price}")
+-                            else:
+-                                whatsapp.send_message(phone_number, f"❌ {search_result.get('message', 'Search failed')}")
+-                        else:
+-                            logger.error(f"❌ Text search API error: {response.status_code}")
+-                            whatsapp.send_message(phone_number, f"Sorry, couldn't search products in that range 😔")
+-                            
+-                    except Exception as e:
+-                        logger.error(f"❌ Price range search error: {e}")
+-                        whatsapp.send_message(phone_number, f"Technical error during search 😔")
+-
+-                elif action == 'send_all_images':
+-                    # User wants to see all images for a specific product
+-                    product_name = metadata.get('product_name', '')
+-                    
+-                    logger.info(f"📸 USER WANTS ALL IMAGES for: {product_name}")
+-                    
+-                    try:
+-                        # Search for the product to get all its images
+-                        import requests
+-                        from concurrent.futures import ThreadPoolExecutor, as_completed
+-                        
+-                        text_search_url = os.getenv('TEXT_SEARCH_API_URL', 'http://localhost:8001')
+-                        response = requests.post(
+-                            f"{text_search_url}/search",
+-                            json={
+-                                "query": product_name,
+-                                "max_results": 10
+-                            },
+-                            timeout=30
+-                        )
+-                        
+-                        if response.status_code == 200:
+-                            search_result = response.json()
+-                            if search_result.get('status') == 'success':
+-                                products = search_result.get('products', [])
+-                                
+-                                # Find exact product match (case-insensitive)
+-                                matching_product = None
+-                                for prod in products:
+-                                    if prod.get('product_name', '').lower() == product_name.lower():
+-                                        matching_product = prod
+-                                        break
+-                                
+-                                # If exact match not found, use first result
+-                                if not matching_product and products:
+-                                    matching_product = products[0]
+-                                
+-                                if matching_product:
+-                                    # Get image_urls (the API returns image_urls, not images)
+-                                    image_urls = matching_product.get('images', [])
+-                                    if not image_urls:
+-                                        image_urls = matching_product.get('image_urls', [])
+-                                    
+-                                    product_price = matching_product.get('price', 'N/A')
+-                                    product_url = matching_product.get('product_url', '')
+-                                    actual_product_name = matching_product.get('product_name', product_name)
+-                                    
+-                                    logger.info(f"📸 Found product: {actual_product_name}")
+-                                    logger.info(f"📷 Total images: {len(image_urls)}")
+-                                    
+-                                    if image_urls:
+-                                        # Send intro message
+-                                        intro_msg = f"""📸 All Images for {actual_product_name}
+-💰 Price: ₹{product_price}
+-📷 Total Images: {len(image_urls)}
+-
+-Bhej raha hoon sare images... 🚀"""
+-                                        whatsapp.send_message(phone_number, intro_msg)
+-                                        
+-                                        # Send all images concurrently
+-                                        def send_product_image(idx, image_url):
+-                                            try:
+-                                                caption = f"📸 Image {idx + 1}/{len(image_urls)}"
+-                                                result = whatsapp.send_media_via_url(phone_number, image_url, caption, "image")
+-                                                logger.info(f"✅ Sent image {idx + 1}/{len(image_urls)}")
+-                                                return result
+-                                            except Exception as e:
+-                                                logger.error(f"❌ Error sending image {idx + 1}: {e}")
+-                                                return False
+-                                        
+-                                        success_count = 0
+-                                        with ThreadPoolExecutor(max_workers=4) as executor:
+-                                            futures = [executor.submit(send_product_image, idx, img_url)
+-                                                      for idx, img_url in enumerate(image_urls)]
+-                                            for future in as_completed(futures):
+-                                                if future.result(): 
+-                                                    success_count += 1
+-                                        
+-                                        logger.info(f"✅ Completed! Sent {success_count}/{len(image_urls)} images")
+-                                        
+-                                        # Send completion message
+-                                        completion_msg = f"""✅ {success_count}/{len(image_urls)} images sent!
+-
+-💰 Price: ₹{product_price}
+-{f'🔗 More info: {product_url}' if product_url else ''}
+-
+-Koi aur product chahiye? 😊"""
+-                                        whatsapp.send_message(phone_number, completion_msg)
+-                                    else:
+-                                        logger.warning(f"⚠️ No images found for product: {actual_product_name}")
+-                                        whatsapp.send_message(phone_number, f"Sorry, no images found for '{actual_product_name}' 😔")
+-                                else:
+-                                    logger.warning(f"⚠️ Product not found: {product_name}")
+-                                    whatsapp.send_message(phone_number, f"Product '{product_name}' not found in our database 😔")
+-                            else:
+-                                logger.error(f"Search API error: {search_result.get('message')}")
+-                                whatsapp.send_message(phone_number, f"❌ {search_result.get('message', 'Search failed')}")
+-                        else:
+-                            logger.error(f"❌ Text search API error: {response.status_code}")
+-                            whatsapp.send_message(phone_number, f"Sorry, couldn't retrieve product images 😔")
+-                            
+-                    except Exception as e:
+-                        logger.error(f"❌ Send all images error: {str(e)}")
+-                        whatsapp.send_message(phone_number, f"Technical error retrieving images 😔")
+-
+-                elif action == 'ai_chat' or action == 'ai_response':
+-                    response = conversation_agent.get_response(conversation, phone_number, metadata)
+-                    whatsapp.send_message(phone_number, response)
+-
+-                elif action == 'save_order_direct' or action == 'save_data_to_google_sheet':
+-                    # Save order directly
+-                    order_data = metadata.get('order_data', metadata.get('data', {}))
+-                    
+-                    # Map classifier field names to validation expected names
+-                    logger.info(f"📋 Raw order data from classifier: {order_data}")
+-                    
+-                    # Normalize field names - classifier might return 'name', 'phone' but we need 'customer_name', 'phone_number'
+-                    if 'name' in order_data and 'customer_name' not in order_data:
+-                        order_data['customer_name'] = order_data.pop('name')
+-                    if 'phone' in order_data and 'phone_number' not in order_data:
+-                        order_data['phone_number'] = order_data.pop('phone')
+-                    
+-                    logger.info(f"✅ Normalized order data: {order_data}")
+-                    
+-                    order_data['order_id'] = f"WV{datetime.now().strftime('%Y%m%d%H%M%S')}{phone_number[-4:]}"
+-                    order_data['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+-                    order_data['status'] = 'Pending'
+ 
+-                    success = order_storage.save_order(order_data)
++# ============================================================================
++# HANDLER HELPERS (called from background threads)
++# ============================================================================
+ 
+-                    if success:
+-                        response = "*Order Confirmed!* Our team will contact you within 24 hours. Thank you! 🙏"
+-                        whatsapp.send_message(phone_number, response)
+-                        orchestrator.clear_user_data(phone_number)
+-                    else:
+-                        whatsapp.send_message(phone_number, "Technical issue saving order. Please call us.")
++def _handle_order_collection(phone_number: str, conversation: str, user_state):
++    """Handle order detail collection flow."""
++    logger.info(f"📝 User in order collection state: {user_state.value}")
++    user_order = orchestrator.get_order_data(phone_number)
++    
++    if user_state.name == 'AWAITING_FINAL_CONFIRMATION':
++        if any(word in conversation.lower() for word in ['yes', 'confirm', 'ha', 'haan', 'ok', 'correct']):
++            try:
++                user_order.order_id = orchestrator._generate_order_id(phone_number)
++                user_order.timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
++                order_storage.save_order(user_order.to_dict())
++                
++                response = f"""✅ ઓર્ડર કન્ફર્મ થયો! / Order Confirmed!
++
++🎉 Order ID: {user_order.order_id}
+ 
+-        return jsonify({"status": "success"}), 200
++અમે તમને જલદી સંપર્ક કરીશું.
++We will contact you soon!
+ 
++આભાર! Thank you for shopping with WatchVine! 🛒"""
++                # send_whatsapp_message(phone_number, response)
++                if 'socketio' in globals():
++                    socketio.emit('new_order', user_order.to_dict())
++                
++                orchestrator.clear_user_data(phone_number)
++                orchestrator.set_user_state(phone_number, orchestrator.ConversationState.ORDER_PLACED)
++            except Exception as e:
++                logger.error(f"Error saving order: {e}")
++                send_whatsapp_message(phone_number, "માફ કરશો, ઓર્ડર સેવ કરવામાં સમસ્યા આવી.\n\nSorry, there was an issue saving your order. Please try again.")
++        else:
++            send_whatsapp_message(phone_number, "કૃપા કરીને સુધારેલી વિગતો આપો.\n\nPlease provide the corrected details.")
++        return
++    
++    if not user_order.customer_name:
++        user_order.customer_name = conversation.strip()
++        logger.info(f"✅ Name collected: {user_order.customer_name}")
++        send_whatsapp_message(phone_number, "તમારું સરનામું શું છે?\n\nPlease provide your delivery address.")
++    elif not user_order.address:
++        user_order.address = conversation.strip()
++        logger.info(f"✅ Address collected: {user_order.address}")
++        orchestrator.set_user_state(phone_number, orchestrator.ConversationState.AWAITING_FINAL_CONFIRMATION)
++        
++        summary = f"""✅ તમારા ઓર્ડરની વિગતો / Your Order Details:
++
++📦 Product: {user_order.product_name or 'N/A'}
++👤 Name: {user_order.customer_name}
++📱 Phone: {user_order.phone_number}
++📍 Address: {user_order.address}
++
++શું તમે આ ઓર્ડર કન્ફર્મ કરવા માંગો છો?
++Do you want to confirm this order?
++
++Type "yes" to confirm or provide corrections."""
++        send_whatsapp_message(phone_number, summary)
++
++
++def _handle_product_search(phone_number: str, conversation: str, classification: dict):
++    """Handle product search requests."""
++    keyword = classification.get('keyword', '')
++    category_key = classification.get('category_key')
++    min_price = classification.get('min_price')
++    max_price = classification.get('max_price')
++    belt_type = classification.get('belt_type')
++    colors = classification.get('colors')
++    
++    query = keyword if keyword else conversation
++    filters = {}
++    
++    if category_key:
++        filters['category_key'] = category_key
++    if min_price:
++        filters['min_price'] = float(min_price)
++    if max_price:
++        filters['max_price'] = float(max_price)
++    if belt_type:
++        filters['belt_type'] = belt_type
++    if colors:
++        filters['colors'] = colors
++    
++    conversation_manager.clear_search_context(phone_number)
++    
++    logger.info(f"🔍 Searching: query='{query}', filters={filters}")
++    products = product_search_handler.search_products(query, filters, limit=50)
++    
++    if products:
++        success, total, sent = send_product_results(phone_number, products, query, start_index=0, batch_size=10)
++        if success:
++            conversation_manager.save_search_context(phone_number, query, products, sent_count=sent)
++            conversation_manager.save_message(phone_number, "assistant", f"Found {total} products for '{query}'")
++    else:
++        error_msg = f"😔 Sorry, no products found for '{query}'. Try different keywords!"
++        send_whatsapp_message(phone_number, error_msg)
++        conversation_manager.save_message(phone_number, "assistant", error_msg)
++
++
++def _handle_show_more(phone_number: str):
++    """Handle pagination ('show more') requests."""
++    search_ctx = conversation_manager.get_search_context(phone_number)
++    
++    if search_ctx:
++        products = search_ctx.get('products', [])
++        query = search_ctx.get('query', '')
++        sent_count = search_ctx.get('sent_count', 0)
++        total_found = search_ctx.get('total_found', 0)
++        
++        if sent_count < total_found:
++            success, total, sent = send_product_results(phone_number, products, query, start_index=sent_count, batch_size=10)
++            if success:
++                conversation_manager.save_search_context(phone_number, query, products, sent_count=sent_count + sent)
++        else:
++            send_whatsapp_message(phone_number, f"✅ You've seen all {total_found} products!")
++    else:
++        send_whatsapp_message(phone_number, "🔍 No active search. Please search for watches first!")
++
++
++def _handle_greeting(phone_number: str):
++    """Handle greeting messages."""
++    greeting_message = """હેલો સર, Watchvine માં આપનું સ્વાગત છે! 🎉
++
++સર, આપને શું જરૂરિયાત છે?
++
++અમારી પાસે Fossil, Tissot, Armani, Tommy, Omega, Hublot, MK, Cartier, Tag Heuer, Rolex, Rado, AP અને Patek Philippe ઉપલબ્ધ છે.
++
++કઈ કંપનીની જોઈએ છે તે કહેશો તો હું ફોટો મોકલું આપું."""
++    
++    send_whatsapp_message(phone_number, greeting_message)
++    conversation_manager.save_message(phone_number, "assistant", greeting_message)
++
++
++def _handle_save_order(phone_number: str, classification: dict):
++    """Handle saving order to Google Sheets."""
++    logger.info("📋 Backend AI triggered: save_data_to_google_sheet")
++    order_data = classification.get('data', {})
++    
++    if not order_data:
++        logger.error("❌ No order data provided by backend AI")
++        send_whatsapp_message(phone_number, "માફ કરશો, ઓર્ડર ડેટા મળ્યો નહીં. કૃપા કરીને ફરીથી પ્રયાસ કરો.\n\nSorry, order data not found. Please try again.")
++        return
++    
++    logger.info(f"📦 Order data received: {order_data}")
++    order_id = f"WV{datetime.now().strftime('%d%m%Y%H%M')}"
++    
++    order_payload = {
++        'order_id': order_id,
++        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
++        'customer_name': order_data.get('name', ''),
++        'phone_number': order_data.get('phone', '') or order_data.get('contact', ''),
++        'email': 'N/A',
++        'address': f"{order_data.get('address', '')}, {order_data.get('area', '')}, Near: {order_data.get('near', '')}, {order_data.get('city', '')}, {order_data.get('state', '')}, {order_data.get('pincode', '')}",
++        'product_name': order_data.get('product_name', ''),
++        'product_url': order_data.get('product_url', ''),
++        'quantity': order_data.get('quantity', 1),
++        'status': 'Pending',
++        'notes': f"Receiver: {order_data.get('to', 'N/A')}"
++    }
++    
++    logger.info(f"💾 Saving order to Google Sheets: {order_id}")
++    
++    try:
++        gas_handler = GoogleAppsScriptHandler()
++        success = gas_handler.save_order(order_payload)
++        
++        # Save order locally to DB for the dashboard
++        try:
++            conversation_manager.db.orders.insert_one(order_payload)
++            logger.info("💾 Order saved locally to MongoDB for dashboard")
++        except Exception as e:
++            logger.error(f"Failed to save order locally: {e}")
++            
++        if success:
++            logger.info(f"✅ Order saved successfully: {order_id}")
++            
++            confirmation_msg = f"""🎉 ઓર્ડર કન્ફર્મ થયો! / Order Confirmed!
++
++Order ID: {order_id}
++
++અમે તમને જલદી સંપર્ક કરીશું!
++We will contact you soon!
++
++આભાર! Thank you for shopping with WatchVine! 🛒✨"""
++            
++            # send_whatsapp_message(phone_number, confirmation_msg)
++            conversation_manager.save_message(phone_number, "assistant", confirmation_msg)
++            
++            if 'socketio' in globals():
++                socketio.emit('new_order', order_payload)
++            
++            logger.info(f"🔔 Admin notification skipped as per new architecture")
++        else:
++            logger.error("❌ Failed to save order to Google Sheets")
++            send_whatsapp_message(phone_number, "માફ કરશો, ઓર્ડર સેવ કરવામાં સમસ્યા આવી.\n\nSorry, there was an issue saving your order. Please try again.")
+     except Exception as e:
+-        logger.error(f"Webhook error: {e}")
+-        return jsonify({"status": "error", "message": str(e)}), 500
++        logger.error(f"❌ Error saving order: {e}", exc_info=True)
++        send_whatsapp_message(phone_number, "માફ કરશો, ઓર્ડર સેવ કરવામાં સમસ્યા આવી.\n\nSorry, there was an issue saving your order. Please try again.")
++
++# ============================================================================
++# STARTUP
++# ============================================================================
+ 
+ if __name__ == '__main__':
+-    logger.info("🚀 STARTING WATCHVINE MAIN APPLICATION")
+-    app.run(host='0.0.0.0', port=5000, debug=False)
++    port = int(os.getenv('PORT', 5000))
++    logger.info(f"🚀 Starting Flask app with SocketIO on port {port}")
++    socketio.run(app, host='0.0.0.0', port=port, debug=False, allow_unsafe_werkzeug=True)
+diff --git a/whatsapp_sender.py b/whatsapp_sender.py
+index f098698..73f96af 100644
+--- a/whatsapp_sender.py
++++ b/whatsapp_sender.py
+@@ -1,6 +1,7 @@
+ """
+ WhatsApp Product Sender - Single File Solution
+ Send product images directly to WhatsApp based on user queries
++Uses Official WhatsApp Cloud API via whatsapp_helper.
+ """
+ 
+ import requests
+@@ -13,12 +14,12 @@ import time
+ # Load environment variables
+ load_dotenv()
+ 
++# Import WhatsApp Cloud API functions from helper
++from whatsapp_helper import send_whatsapp_message, send_whatsapp_media
++
+ # =====================================================
+-# CONFIGURATION - Update these values
++# CONFIGURATION
+ # =====================================================
+-EVOLUTION_API_URL = os.getenv("EVOLUTION_API_URL", "http://72.62.76.36:8080")
+-INSTANCE_NAME = os.getenv("INSTANCE_NAME", "whatsapp bot")
+-API_KEY = os.getenv("EVOLUTION_API_KEY", "ayushpatel143597")
+ 
+ # Local Product Search API
+ SEARCH_API_URL = os.getenv("TEXT_SEARCH_API_URL", "http://text_search_api:8001")
+@@ -46,44 +47,13 @@ def search_products(query: str, max_results: int = 5) -> Dict:
+         return {"status": "error", "products": []}
+ 
+ 
+-def send_whatsapp_image(phone_number: str, image_base64: str, caption: str = "") -> Dict:
+-    """Send image to WhatsApp via Evolution API."""
+-    try:
+-        url = f"{EVOLUTION_API_URL}/message/sendMedia/{INSTANCE_NAME}"
+-        
+-        headers = {
+-            "Content-Type": "application/json",
+-            "apikey": API_KEY
+-        }
+-        
+-        payload = {
+-            "number": phone_number,
+-            "mediatype": "image",
+-            "media": image_base64,
+-            "caption": caption
+-        }
+-        
+-        response = requests.post(url, json=payload, headers=headers, timeout=30)
+-        return {
+-            "success": response.status_code in [200, 201],
+-            "caption": caption
+-        }
+-    
+-    except Exception as e:
+-        print(f"❌ Send error: {e}")
+-        return {
+-            "success": False,
+-            "caption": caption
+-        }
+-
+-
+ def send_single_product_images(phone_number: str, product: Dict, product_idx: int, total_products: int) -> Dict:
+-    """Send all images for a single product in parallel."""
++    """Send all images for a single product."""
+     product_name = product['product_name']
+     price = product['price']
+-    images_base64 = product.get('images_base64', [])
++    image_urls = product.get('image_urls', [])
+     
+-    if not images_base64:
++    if not image_urls:
+         return {
+             "product_name": product_name,
+             "success": False,
+@@ -93,64 +63,32 @@ def send_single_product_images(phone_number: str, product: Dict, product_idx: in
+     
+     print(f"[{product_idx}/{total_products}] 📦 {product_name}")
+     print(f"              💰 ₹{price}")
+-    print(f"              📸 Sending {len(images_base64)} images in parallel...")
++    print(f"              📸 Sending {len(image_urls)} images...")
+     
+-    # Send all images for this product in parallel
++    # Send all images for this product
+     success_count = 0
+     
+-    with ThreadPoolExecutor(max_workers=5) as executor:
+-        futures = []
+-        for img_idx, img_base64 in enumerate(images_base64, 1):
+-            # Only add caption to first image
+-            caption = f"📦 {product_name}\n💰 ₹{price}\n📸 Image {img_idx}/{len(images_base64)}" if img_idx == 1 else f"📸 {img_idx}/{len(images_base64)}"
+-            future = executor.submit(send_whatsapp_image, phone_number, img_base64, caption)
+-            futures.append(future)
+-        
+-        # Wait for all images to be sent
+-        for future in as_completed(futures):
+-            try:
+-                result = future.result()
+-                if result['success']:
+-                    success_count += 1
+-            except Exception as e:
+-                print(f"              ❌ Error: {e}")
++    for img_idx, img_url in enumerate(image_urls, 1):
++        # Only add caption to first image
++        caption = f"📦 {product_name}\n💰 ₹{price}\n📸 Image {img_idx}/{len(image_urls)}" if img_idx == 1 else f"📸 {img_idx}/{len(image_urls)}"
++        result = send_whatsapp_media(phone_number, img_url, caption)
++        if result:
++            success_count += 1
++        time.sleep(0.5)  # Rate limiting for WhatsApp API
+     
+-    print(f"              ✅ Sent {success_count}/{len(images_base64)} images\n")
++    print(f"              ✅ Sent {success_count}/{len(image_urls)} images\n")
+     
+     return {
+         "product_name": product_name,
+         "success": success_count > 0,
+         "images_sent": success_count,
+-        "total_images": len(images_base64)
++        "total_images": len(image_urls)
+     }
+ 
+ 
+-def send_whatsapp_text(phone_number: str, message: str) -> bool:
+-    """Send text message to WhatsApp."""
+-    try:
+-        url = f"{EVOLUTION_API_URL}/message/sendText/{INSTANCE_NAME}"
+-        
+-        headers = {
+-            "Content-Type": "application/json",
+-            "apikey": API_KEY
+-        }
+-        
+-        payload = {
+-            "number": phone_number,
+-            "text": message
+-        }
+-        
+-        response = requests.post(url, json=payload, headers=headers, timeout=30)
+-        return response.status_code in [200, 201]
+-    
+-    except Exception as e:
+-        print(f"❌ Text send error: {e}")
+-        return False
+-
+-
+ def send_products_to_whatsapp(phone_number: str, user_query: str, max_products: int = 5) -> bool:
+     """
+-    Main function: Search products and send ALL images to WhatsApp in parallel.
++    Main function: Search products and send ALL images to WhatsApp.
+     
+     Args:
+         phone_number: WhatsApp number with country code (e.g., "919876543210")
+@@ -168,11 +106,16 @@ def send_products_to_whatsapp(phone_number: str, user_query: str, max_products:
+     print("="*70 + "\n")
+     
+     # Clean query (remove common words)
++    import re
+     query = user_query.lower()
+     remove_words = ["chahiye", "dikhao", "show", "me", "muje", "mujhe", "ki", "ka", "ke", "de", "do"]
+-    for word in remove_words:
+-        query = query.replace(word, "")
+-    query = query.strip()
++    
++    # Use word boundaries (\b) to only match the exact whole word
++    pattern = r'\b(?:' + '|'.join(remove_words) + r')\b'
++    query = re.sub(pattern, '', query)
++    
++    # Clean up any extra spaces left behind
++    query = ' '.join(query.split())
+     
+     print(f"🔍 Searching for: '{query}'")
+     
+@@ -181,7 +124,7 @@ def send_products_to_whatsapp(phone_number: str, user_query: str, max_products:
+     
+     if result['status'] != 'success' or len(result['products']) == 0:
+         print(f"❌ No products found for '{query}'\n")
+-        send_whatsapp_text(
++        send_whatsapp_message(
+             phone_number,
+             f"😕 Sorry, no products found matching '{query}'.\n\nTry:\n• Brand names (Rolex, Louis Vuitton)\n• Product types (watch, bag)"
+         )
+@@ -193,34 +136,27 @@ def send_products_to_whatsapp(phone_number: str, user_query: str, max_products:
+     print(f"✅ Found {total_products} products with {total_images} total images\n")
+     
+     # Send initial message
+-    send_whatsapp_text(
++    send_whatsapp_message(
+         phone_number,
+-        f"✅ Found {total_products} products with {total_images} images matching '{query}'!\n\n⚡ Sending all images in parallel..."
++        f"✅ Found {total_products} products with {total_images} images matching '{query}'!\n\n⚡ Sending images..."
+     )
+     
+-    # Send all products in parallel (each product sends its images in parallel too)
++    # Send all products sequentially (with rate limiting)
+     total_images_sent = 0
+     results = []
+     
+-    with ThreadPoolExecutor(max_workers=3) as executor:
+-        futures = []
+-        for idx, product in enumerate(result['products'], 1):
+-            future = executor.submit(send_single_product_images, phone_number, product, idx, total_products)
+-            futures.append(future)
+-        
+-        # Collect results
+-        for future in as_completed(futures):
+-            try:
+-                result = future.result()
+-                results.append(result)
+-                total_images_sent += result['images_sent']
+-            except Exception as e:
+-                print(f"❌ Error processing product: {e}")
++    for idx, product in enumerate(result['products'], 1):
++        try:
++            res = send_single_product_images(phone_number, product, idx, total_products)
++            results.append(res)
++            total_images_sent += res['images_sent']
++        except Exception as e:
++            print(f"❌ Error processing product: {e}")
+     
+     elapsed_time = time.time() - start_time
+     
+     # Send completion message
+-    send_whatsapp_text(
++    send_whatsapp_message(
+         phone_number,
+         f"✅ Sent {total_images_sent} images from {len(results)} products in {elapsed_time:.1f} seconds!\n\nNeed more options? Just ask!"
+     )
