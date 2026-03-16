@@ -1,0 +1,10 @@
+packages:
+  "socket.io-client": "Real-time communication for chat and order updates"
+  "date-fns": "Human-readable date and time formatting for messages"
+  "clsx": "Utility for constructing className strings conditionally"
+  "tailwind-merge": "Utility to merge tailwind classes without style conflicts"
+  "lucide-react": "Beautiful SVG icons"
+
+notes:
+  - App assumes API is served under `/api` and Socket.IO connects to the origin
+  - Frontend uses TanStack Query hooks from `@workspace/api-client-react`
